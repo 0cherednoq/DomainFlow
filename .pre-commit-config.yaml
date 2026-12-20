@@ -1,0 +1,9 @@
+repos:
+  - repo: local
+    hooks:
+      - id: quick
+        name: DomainFlow lint, architecture and offline tests
+        entry: uv run --locked poe quick
+        language: system
+        pass_filenames: false
+        always_run: true

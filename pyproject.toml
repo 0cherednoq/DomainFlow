@@ -1,0 +1,151 @@
+[build-system]
+requires = ["hatchling>=1.27,<2", "hatch-vcs>=0.5,<1"]
+build-backend = "hatchling.build"
+
+[project]
+name = "domainflow"
+dynamic = ["version"]
+description = "Typed Python tools for planning DNS changes and domain migrations"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+keywords = ["dns", "domains", "nameservers", "asyncio"]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Internet :: Name Service (DNS)",
+    "Typing :: Typed",
+]
+dependencies = ["pydantic>=2.10,<3"]
+
+[project.urls]
+Repository = "https://github.com/0cherednoq/domainflow"
+Issues = "https://github.com/0cherednoq/domainflow/issues"
+Changelog = "https://github.com/0cherednoq/domainflow/releases"
+
+[tool.hatch.version]
+source = "vcs"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/domainflow"]
+
+[tool.hatch.build.targets.sdist]
+include = ["/src/domainflow", "/tests", "/scripts", "/SPEC.md", "/CONTRIBUTING.md"]
+
+[dependency-groups]
+dev = [
+    "actionlint-py>=1.7",
+    "check-wheel-contents>=0.6",
+    "deptry>=0.23",
+    "import-linter>=2.5,<3",
+    "mypy>=1.15",
+    "poethepoet>=0.32",
+    "pre-commit>=4.2",
+    "pytest>=8.3",
+    "pytest-asyncio>=1",
+    "pytest-cov>=6",
+    "pytest-socket>=0.7",
+    "ruff>=0.11",
+    "twine>=6.1",
+    "zizmor>=1.5",
+]
+
+[tool.poe.tasks]
+fmt = [{ cmd = "ruff check --fix ." }, { cmd = "ruff format ." }]
+architecture = [
+    { cmd = "lint-imports --no-logo --no-cache", env = { PYTHONIOENCODING = "utf-8" } },
+    { cmd = "python scripts/check_boundaries.py" },
+]
+lint = [
+    { cmd = "ruff check ." },
+    { cmd = "ruff format --check ." },
+    { cmd = "mypy" },
+    { cmd = "deptry src" },
+    { ref = "architecture" },
+]
+test = "pytest --cov=domainflow --cov-report=term-missing"
+workflows = [{ cmd = "actionlint" }, { cmd = "zizmor --offline --min-severity low .github/workflows" }]
+quick = ["lint", "test"]
+package = "python scripts/check_package.py"
+check = ["quick", "workflows", "package"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests", "scripts"]
+
+[tool.ruff.lint]
+select = [
+    "E", "F", "W", "I", "UP", "B", "C4", "ASYNC", "S", "SIM",
+    "RUF", "T20", "PIE", "PTH", "PERF", "N", "ARG", "ANN", "C90",
+]
+ignore = ["RUF001", "RUF002", "RUF003"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101"]
+"scripts/check_package.py" = ["S603"]
+
+[tool.mypy]
+python_version = "3.12"
+files = ["src", "scripts", "tests"]
+strict = true
+warn_unreachable = true
+plugins = ["pydantic.mypy"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-ra --strict-config --strict-markers --disable-socket --allow-unix-socket --import-mode=importlib"
+asyncio_mode = "strict"
+asyncio_default_fixture_loop_scope = "function"
+filterwarnings = ["error"]
+
+[tool.coverage.run]
+branch = true
+source = ["domainflow"]
+relative_files = true
+
+[tool.coverage.report]
+fail_under = 90
+show_missing = true
+
+[tool.importlinter]
+root_package = "domainflow"
+include_external_packages = true
+unmatched_ignore_imports_alerting = "error"
+
+[[tool.importlinter.contracts]]
+id = "layers"
+name = "Every module belongs to a layer. Dependencies point downwards."
+type = "layers"
+containers = ["domainflow"]
+exhaustive = true
+layers = ["client", "workflows | providers", "services", "ports", "models"]
+
+[[tool.importlinter.contracts]]
+id = "adapters"
+name = "Adapters implement ports. They cannot call application services."
+type = "forbidden"
+source_modules = ["domainflow.providers"]
+forbidden_modules = ["domainflow.services"]
+
+[[tool.importlinter.contracts]]
+id = "injection"
+name = "The client accepts injected ports and never constructs provider clients."
+type = "forbidden"
+source_modules = ["domainflow.client"]
+forbidden_modules = ["domainflow.providers"]
+
+[[tool.importlinter.contracts]]
+id = "providers"
+name = "Each provider is independent. Register new adapters explicitly."
+type = "layers"
+containers = ["domainflow.providers"]
+exhaustive = true
+layers = ["cloudflare | namecheap"]
