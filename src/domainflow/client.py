@@ -3,7 +3,7 @@
 from collections.abc import AsyncGenerator
 from typing import TypedDict, Unpack
 
-from .models import DomainFlowError, HostMapping
+from .models import Delegation, DomainFlowError, HostMapping
 from .models.hosts import hostname
 from .models.operation import Observation, Operation, Plan, Report, Result, Timing
 from .models.requests import (
@@ -28,14 +28,11 @@ from .workflows.resources import (
 )
 
 
-class MigrationOptions(TypedDict, total=False):
+class SiteOptions(TypedDict, total=False):
     verify_dns: bool
     verify_http: bool
     verify_https: bool
     create_records_before_ns: bool
-
-
-class SiteOptions(MigrationOptions, total=False):
     hosts: tuple[str, ...]
     target: Destination
     ttl: int
@@ -65,6 +62,8 @@ class DomainFlow:
     ) -> None:
         if request_timeout <= 0 or concurrency < 1:
             raise ValueError("Expected positive timeout and concurrency")
+        if checks is None and dns is not None and isinstance(dns, Verification):
+            checks = dns
         self._ctx = Context(
             dns,
             dns if old_dns is None else old_dns,
@@ -82,6 +81,22 @@ class DomainFlow:
         self.zones = Zones(self._ctx, dns)
         self.records = Records(dns, checks=checks)
 
+    async def _dns(self, name: str) -> bool:
+        snap = await self.zones.read(name)
+        routes = tuple(
+            r for r in snap.records if r.name == name and r.type in {"A", "AAAA", "CNAME"}
+        )
+        if not routes:
+            raise DomainFlowError("missing_target")
+        return await self.verification.dns(name, routes, snap.zone.nameservers)
+
+    def _source(self, key: str) -> str:
+        if key == "registration":
+            return self._ctx.registrar.provider if self._ctx.registrar else "registrar"
+        if key in {"records", "zone"}:
+            return self._ctx.dns.provider if self._ctx.dns else "dns"
+        return "parent" if key in {"delegation", "dnssec"} else "checks"
+
     async def inspect(
         self,
         domain: str,
@@ -92,6 +107,8 @@ class DomainFlow:
         probes = {
             "registration": self.registration.get,
             "delegation": self.delegation.inspect,
+            "dns": self._dns,
+            "dnssec": self.delegation.check_dnssec,
             "zone": self.zones.covering,
             "records": self.zones.read,
             "http": self.verification.http,
@@ -111,7 +128,7 @@ class DomainFlow:
             observations.append(
                 Observation(
                     check=key,
-                    source=key,
+                    source=value.source if isinstance(value, Delegation) else self._source(key),
                     observed_at=self._ctx.clock.now(),
                     value=value,
                     reason=reason,
@@ -132,6 +149,9 @@ class DomainFlow:
         async for state in self.execute(operation, force=force):
             operation = state
         return operation
+
+    def resume(self, operation: Operation) -> Operation:
+        return engine.resume(self._ctx, operation)
 
     def cancel(self, operation: Operation) -> Operation:
         return engine.cancel(self._ctx, operation)
@@ -160,8 +180,8 @@ class DomainFlow:
             await self.plan(ConnectRequest.model_validate({"new": new, **values}))
         )
 
-    async def migrate_dns(self, domain: str, **values: Unpack[MigrationOptions]) -> Result:
-        return await self.apply(await self.plan(MigrateRequest(domain=domain, **values)))
+    async def migrate_dns(self, domain: str) -> Result:
+        return await self.apply(await self.plan(MigrateRequest(domain=domain)))
 
     async def disconnect(self, domain: str, *, hosts: tuple[str, ...] = ("@",)) -> Result:
         return await self.apply(await self.plan(DisconnectRequest(domain=domain, hosts=hosts)))

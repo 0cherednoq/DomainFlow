@@ -150,11 +150,21 @@ def _after(changes: ChangeSet) -> Snapshot:
     return current
 
 
-def _creation(ctx: Context, p: Plan) -> Plan:
+async def _creation(ctx: Context, p: Plan) -> Plan:
     dns = require(ctx.dns)
     if not isinstance(dns, ZoneCreator) or not dns.account_id:
         raise DomainFlowError("zone_creation_unavailable")
     allowed(dns.create_access)
+    reg = ctx.registrar
+    if reg:
+        registration = await DelegationService(ctx).get(p.domain)
+        p = p.model_copy(
+            update={
+                "registration": registration,
+                "registrar_provider": reg.provider,
+                "registrar_account": reg.account_id,
+            }
+        )
     warnings = (*p.warnings, "refresh_after_creation")
     if dns.create_access == Access.UNKNOWN:
         warnings += ("access_unknown",)
@@ -182,7 +192,7 @@ async def _prepare(ctx: Context, p: Plan) -> Plan:
         raise DomainFlowError("delegation_unknown")
     p = p.model_copy(update={"domain": domain, "zone": zone, "parent": parent})
     if not zone:
-        return _creation(ctx, p)
+        return await _creation(ctx, p)
     target = await zones.snapshot(zone)
     p = p.model_copy(update={"target": target})
     if not zone.nameservers:
@@ -275,7 +285,10 @@ def _routing(ctx: Context, g: Graph, p: Plan, zone: Zone) -> Plan:
         return p
     changing = require(p.parent).nameservers != zone.nameservers
     early = (
-        changing and req.create_records_before_ns and require(ctx.dns).capabilities.early_records
+        changing
+        and isinstance(req, Sites)
+        and req.create_records_before_ns
+        and require(ctx.dns).capabilities.early_records
     )
     g.writes("dns.preserve", p.preserve)
     if early:
@@ -298,6 +311,14 @@ def _routing(ctx: Context, g: Graph, p: Plan, zone: Zone) -> Plan:
     return p
 
 
+def _cleanup_names(request: Request) -> tuple[str, ...]:
+    if isinstance(request, DisconnectRequest):
+        return expand(request.domain, request.hosts)
+    if isinstance(request, ReplaceRequest):
+        return tuple(dict.fromkeys(pair.old for pair in request.pairs))
+    return ()
+
+
 def graph(ctx: Context, p: Plan) -> Plan:
     g = Graph(p.created_at)
     g.add("domain.inspect", p.domain)
@@ -308,8 +329,8 @@ def graph(ctx: Context, p: Plan) -> Plan:
     if not p.zone:
         return p.model_copy(update={"steps": tuple(g.steps)})
     g.writes("old.cleanup", p.cleanup)
-    if p.cleanup:
-        for name in dict.fromkeys(c.before.name for c in p.cleanup.changes if c.before):
+    if p.cleanup and not p.cleanup.blockers:
+        for name in _cleanup_names(p.request):
             g.add("old.verify", name, role="checks")
     if p.cleanup_error or (p.cleanup and p.cleanup.blockers):
         g.add("old.cleanup", p.domain, role="old_dns")

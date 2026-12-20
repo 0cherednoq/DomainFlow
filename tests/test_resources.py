@@ -191,3 +191,65 @@ async def test_poll_and_socket_isolation() -> None:
         socket.socket()
     assert SystemClock().now().tzinfo == UTC
     assert SystemClock().monotonic() >= 0
+
+
+@pytest.mark.asyncio
+async def test_direct_delegation_token_binds_account_and_before_and_after() -> None:
+    from domainflow import DomainFlow
+    from tests.test_flow import NEW, NS, OTHER, Memory, Probe, Registry
+
+    dns, checks = Memory(), Probe()
+    checks.parent = Delegation(nameservers=OTHER, ds=None)
+    reg = Registry(checks, dns)
+    service = DomainFlow(registrar=reg, checks=checks, clock=Clock()).delegation
+    token = service.token(NEW, OTHER, NS)
+    with pytest.raises(DomainFlowError, match="confirmation_required"):
+        await service.set_nameservers(NEW, NS, confirmation=service.token(NEW, NS, OTHER))
+    with pytest.raises(DomainFlowError, match="dnssec"):
+        await service.set_nameservers(NEW, NS, confirmation=token)
+    checks.parent = Delegation(nameservers=OTHER, ds=False)
+    await service.set_nameservers(NEW, NS, confirmation=token)
+    await service.set_nameservers(NEW, NS, confirmation=token)
+    assert dns.log == ["delegate"]
+    await service.wait(NEW, NS)
+    with pytest.raises(DomainFlowError, match="timeout"):
+        await service.wait(NEW, OTHER, limit=1)
+
+
+@pytest.mark.asyncio
+async def test_inspect_keeps_independent_sources_and_dns_probe() -> None:
+    from domainflow import DomainFlow
+    from tests.test_flow import NEW, NS, A, Memory, Probe
+
+    record = A.model_copy(update={"name": NEW})
+    dns = Memory(NEW, record)
+    checks = Probe()
+    flow = DomainFlow(dns=dns, checks=checks)
+    report = await flow.inspect(NEW, checks=("registration", "zone", "delegation", "dns", "dnssec"))
+    assert [x.source for x in report.observations] == [
+        "registrar",
+        "memory",
+        "parent",
+        "checks",
+        "parent",
+    ]
+    assert report.observations[0].reason == "unsupported"
+    assert report.observations[-2].value is True and report.observations[-1].value is False
+    assert await flow.verification.readiness(NEW, (record,), NS, http=True, https=True)
+    assert (await flow.zones.ensure(NEW)) == (await flow.zones.wait_active(NEW))
+    assert not dns.log
+    await SystemClock().sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_custom_dns_may_provide_its_own_verification() -> None:
+    from domainflow import DomainFlow
+    from tests.test_flow import IP, NEW, Memory, Probe
+
+    class Combined(Memory, Probe):
+        def __init__(self) -> None:
+            Memory.__init__(self)
+            Probe.__init__(self)
+
+    client = Combined()
+    assert (await DomainFlow(dns=client).connect(NEW, target=IP)).status == "succeeded"

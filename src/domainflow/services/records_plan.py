@@ -191,6 +191,8 @@ class _Plan:
         return (
             self.owned is not None
             and same_zone(self.owned.zone, self.snapshot.zone)
+            and self.owned.revision == self.snapshot.revision
+            and self.owned.zone.revision == self.snapshot.zone.revision
             and record in self.owned.records
         )
 

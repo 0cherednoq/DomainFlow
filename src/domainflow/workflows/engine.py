@@ -94,15 +94,14 @@ def _wait(ctx: Context, op: Operation, step: Step, reason: str) -> Operation:
     delay = min(60.0, op.timing.interval * 2 ** min(step.attempts - 1, 6))
     end = min(require(step.deadline), op.deadline)
     if error:
-        end = min(end, require(step.started_at) + timedelta(seconds=op.timing.retry))
+        retry_deadline = step.retry_deadline or now + timedelta(seconds=op.timing.retry)
+        not_before = now + timedelta(seconds=error.retry_after or 0)
+        step = step.model_copy(update={"retry_deadline": retry_deadline, "not_before": not_before})
+        end = min(end, retry_deadline)
     delay = max(delay, (error.retry_after or 0) if error else 0)
     if now >= end:
         return _stop(ctx, op, step, "timeout")
-    due = now + timedelta(seconds=delay)
-    if error and error.retry_after:
-        due = max(now + timedelta(seconds=error.retry_after), min(end, due))
-    else:
-        due = min(end, due)
+    due = min(end, now + timedelta(seconds=delay))
     step = step.model_copy(
         update={"status": "retrying" if error else "waiting", "next_run_at": due, "reason": reason}
     )
@@ -169,13 +168,15 @@ async def _sites(ctx: Context, op: Operation) -> Operation:
     async def verify(step: Step) -> Step:
         async with limit:
             began = ctx.clock.monotonic()
+            passed = list(step.passed)
             try:
-                passed = await check_site(ctx, op, step)
+                await check_site(ctx, op, step, passed)
             except DomainFlowError as error:
                 return _elapsed(
                     ctx,
                     step,
                     began,
+                    passed=tuple(passed),
                     error=error.failure(step.id),
                     reason=error.code,
                     status="waiting" if step.required else "failed",
@@ -185,7 +186,7 @@ async def _sites(ctx: Context, op: Operation) -> Operation:
                     ctx,
                     step,
                     began,
-                    passed=passed,
+                    passed=tuple(passed),
                     status="succeeded",
                     completed_at=ctx.clock.now(),
                 )
@@ -193,7 +194,7 @@ async def _sites(ctx: Context, op: Operation) -> Operation:
                 ctx,
                 step,
                 began,
-                passed=passed,
+                passed=tuple(passed),
                 reason="not_ready",
                 status="waiting" if step.required else "failed",
             )
@@ -237,6 +238,45 @@ def _paused(op: Operation, now: datetime, force: bool) -> bool:
     return not force or any(s.error and s.error.retry_after for s in op.steps)
 
 
+def _expired(op: Operation, step: Step, now: datetime) -> bool:
+    return now >= op.deadline or any(
+        s.deadline
+        and (now >= s.deadline or (s.retry_deadline is not None and now >= s.retry_deadline))
+        for s in op.steps
+        if s.id == step.id or (step.group == s.group == "site.verify" and s.status not in _DONE)
+    )
+
+
+def resume(ctx: Context, op: Operation) -> Operation:
+    """Renew expired waiting windows without overriding a provider rate limit."""
+    if op.reason != "timeout" or op.completed_at:
+        raise DomainFlowError("not_timed_out")
+    now = ctx.clock.now()
+    pending = [s for s in op.steps if s.status not in _DONE]
+    ready = max((s.not_before for s in pending if s.not_before), default=now)
+    start_at = max(ready, now)
+    reset = [
+        s.model_copy(
+            update={
+                "deadline": None,
+                "retry_deadline": None,
+                "next_run_at": start_at,
+                "status": "waiting",
+            }
+        )
+        for s in pending
+        if s.started_at
+    ]
+    return _update(
+        ctx,
+        op,
+        *reset,
+        status="waiting",
+        next_run_at=start_at,
+        deadline=start_at + timedelta(seconds=op.timing.operation),
+    )
+
+
 async def execute(ctx: Context, op: Operation, *, force: bool = False) -> AsyncGenerator[Operation]:
     if op.version != 1:
         raise DomainFlowError("unsupported_version")
@@ -248,7 +288,7 @@ async def execute(ctx: Context, op: Operation, *, force: bool = False) -> AsyncG
     authorized = False
     while step := _next(op):
         now = ctx.clock.now()
-        if now >= op.deadline or (step.deadline and now >= step.deadline):
+        if _expired(op, step, now):
             yield _stop(ctx, op, step, "timeout")
             return
         if ctx.clock.monotonic() - began >= op.timing.budget and not authorized:

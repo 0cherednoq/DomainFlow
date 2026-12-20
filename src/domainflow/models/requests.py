@@ -3,7 +3,7 @@
 from ipaddress import IPv4Address, IPv6Address, ip_address
 from typing import Annotated, Literal, Self
 
-from pydantic import Field, TypeAdapter, field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 
 from .dns import Record, Value, within
 from .hosts import HostMapping, hostname
@@ -117,7 +117,7 @@ class ConnectRequest(Sites):
     target: Destination
 
 
-class MigrateRequest(Policy):
+class MigrateRequest(Value):
     kind: Literal["migrate_dns"] = "migrate_dns"
     domain: str
     _domain = field_validator("domain")(hostname)
@@ -131,7 +131,8 @@ class DisconnectRequest(Value):
 
     @model_validator(mode="after")
     def validate_hosts(self) -> Self:
-        expand(self.domain, self.hosts)
+        if len(set(expand(self.domain, self.hosts))) != len(self.hosts):
+            raise ValueError("Duplicate host")
         return self
 
 
@@ -139,4 +140,3 @@ Request = Annotated[
     ReplaceRequest | ConnectRequest | MigrateRequest | DisconnectRequest,
     Field(discriminator="kind"),
 ]
-request_adapter = TypeAdapter(Request)

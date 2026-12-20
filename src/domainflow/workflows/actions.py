@@ -57,22 +57,34 @@ async def _create(ctx: Context, op: Operation) -> Decision:
         if fresh.zone is None:
             raise DomainFlowError(fresh.blockers[0] if fresh.blockers else "stale_plan")
         # Retain the history of the original creation across the new planning boundary.
-        steps = (
-            *op.steps,
+        inspect = fresh.steps[0]
+        refreshed = inspect.model_copy(
+            update={"id": inspect.id + ":created", "dependencies": (op.steps[-1].id,)}
+        )
+        tail = (
+            refreshed,
             *(
-                s.model_copy(update={"dependencies": (op.steps[-1].id,)})
-                if s.dependencies == (fresh.steps[0].id,)
+                s.model_copy(update={"dependencies": (refreshed.id,)})
+                if s.dependencies == (inspect.id,)
                 else s
                 for s in fresh.steps[1:]
             ),
         )
-        extended = fresh.model_copy(update={"steps": (*p.steps, *steps[len(op.steps) :])}).sealed()
+        steps = (*op.steps, *tail)
+        extended = fresh.model_copy(update={"steps": (*p.steps, *tail)}).sealed()
         return Decision(
             updates={"plan": extended, "steps": steps, "current": fresh.target, "old": fresh.old}
         )
     if not isinstance(dns, ZoneCreator) or dns.create_access != p.create_access:
         raise DomainFlowError("stale_plan")
     allowed(dns.create_access)
+    if p.registration:
+        reg = require(ctx.registrar, "stale_plan")
+        if (reg.provider, reg.account_id) != (
+            p.registrar_provider,
+            p.registrar_account,
+        ) or await DelegationService(ctx).get(p.domain) != p.registration:
+            raise DomainFlowError("stale_plan")
     if await DelegationService(ctx).inspect(p.domain) != p.parent:
         raise DomainFlowError("stale_plan")
     return Decision(write=lambda: dns.create_zone(p.domain))
@@ -90,6 +102,9 @@ async def _delegate(ctx: Context, op: Operation) -> Decision:
         return Decision(ns=ns)
     if parent.nameservers != require(p.parent).nameservers or parent.registered is False:
         raise DomainFlowError("stale_plan")
+    decision = await _registrar(ctx, p, ns, service) if p.registration else None
+    if decision and not decision.write:
+        return decision
     if parent.ds is not False:
         raise DomainFlowError("dnssec")
     if p.source:
@@ -97,7 +112,7 @@ async def _delegate(ctx: Context, op: Operation) -> Decision:
         _same(source, p.source)
         if not source.zone.active:
             raise DomainFlowError("source_mismatch")
-    return await _registrar(ctx, p, ns, service)
+    return require(decision, "manual_delegation")
 
 
 async def _registrar(
@@ -195,14 +210,12 @@ async def _safe_publish(ctx: Context, op: Operation, step: Step, actual: Snapsho
     parent = await DelegationService(ctx).inspect(p.domain)
     if parent.source != "parent" or parent.registered is False:
         raise DomainFlowError("stale_plan")
-    if parent.nameservers != actual.zone.nameservers:
-        if parent.nameservers != require(p.parent).nameservers or any(
-            s.group == "delegation.wait" and s.status == "succeeded" for s in op.steps
-        ):
-            raise DomainFlowError("stale_plan")
-    elif not actual.zone.active and any(
-        s.group == "dns.wait_active" and s.status == "succeeded" for s in op.steps
+    if parent.nameservers != actual.zone.nameservers and (
+        parent.nameservers != require(p.parent).nameservers
+        or any(s.group == "delegation.wait" and s.status == "succeeded" for s in op.steps)
     ):
+        raise DomainFlowError("stale_plan")
+    if not actual.zone.active and require(op.current).zone.active:
         raise DomainFlowError("stale_plan")
     if p.source and step.group == "dns.preserve":
         _same(await Zones(ctx, ctx.source).read(p.domain), p.source)
@@ -229,7 +242,7 @@ async def _activation(ctx: Context, op: Operation, step: Step) -> Decision:
     return Decision(write=lambda: dns.request_activation(live.zone))
 
 
-async def check_site(ctx: Context, op: Operation, step: Step) -> tuple[str, ...]:
+async def check_site(ctx: Context, op: Operation, step: Step, passed: list[str]) -> None:
     req = op.plan.request
     if not isinstance(req, Sites):
         raise DomainFlowError("invalid_request")
@@ -237,7 +250,6 @@ async def check_site(ctx: Context, op: Operation, step: Step) -> tuple[str, ...]
     expected = tuple(r for r in op.plan.desired if r.name == step.name)
     if not expected:
         raise DomainFlowError("missing_target")
-    passed = list(step.passed)
     if (
         req.verify_dns
         and "dns" not in passed
@@ -248,7 +260,6 @@ async def check_site(ctx: Context, op: Operation, step: Step) -> tuple[str, ...]
         passed.append("http")
     if req.verify_https and "https" not in passed and await checks.https(step.name):
         passed.append("https")
-    return tuple(passed)
 
 
 async def reconcile(ctx: Context, op: Operation, step: Step) -> Decision:
@@ -259,8 +270,10 @@ async def reconcile(ctx: Context, op: Operation, step: Step) -> Decision:
     if (p.provider, p.account_id) != (dns.provider, dns.account_id):
         raise DomainFlowError("stale_plan")
     if step.group == "domain.inspect":
+        if p.publish and not p.publish.changes:
+            _confirmed(p, p.publish.confirmations)
         if p.target and not any(s.change for s in p.steps):
-            await _live(ctx, op, active=False)
+            await _live(ctx, op, active=len(p.steps) == 1)
         return Decision()
     return await _dispatch(ctx, op, step)
 

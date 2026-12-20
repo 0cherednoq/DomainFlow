@@ -75,6 +75,8 @@ class Step(Value):
     completed_at: datetime | None = None
     next_run_at: datetime | None = None
     deadline: datetime | None = None
+    retry_deadline: datetime | None = None
+    not_before: datetime | None = None
     active_ms: int = 0
     wait_ms: int = 0
     attempts: int = 0

@@ -215,3 +215,10 @@ def test_keep_distinct_records_and_avoid_order_dependent_approvals() -> None:
 def test_preserve_blocks_extra_route_and_invalid_priority() -> None:
     assert diff(zone(V6), (A,), CAPS, preserve=True).blockers
     assert diff(zone(), (MAIL.model_copy(update={"priority": None}),), CAPS, preserve=True).blockers
+
+
+def test_ownership_does_not_survive_identifier_churn() -> None:
+    old = zone(B).model_copy(update={"revision": "before"})
+    now = zone(B).model_copy(update={"revision": "after"})
+    assert cleanup_diff(now, (B.name,), owned=old).confirmations
+    assert diff(now, (A,), CAPS, owned=old).confirmations

@@ -360,3 +360,19 @@ async def test_publish_updates_the_provider_id_assigned_during_preservation() ->
     assert target.log == ["write", "write", "delegate"]
     assert target.snapshot.records == (final,)
     assert source.snapshot.records == (previous,)
+
+
+@pytest.mark.asyncio
+async def test_missing_account_prevents_zone_creation() -> None:
+    target, source, checks = initial_zones()
+    target.exists = False
+    flow = DomainFlow(
+        dns=target, checks=checks, registrar=EmptyRegistrar(checks, target), source_dns=source
+    )
+    assert (await flow.migrate_dns(NEW)).reason == "not_in_account"
+    assert not target.log
+
+
+def test_domain_migration_rejects_site_only_options() -> None:
+    with pytest.raises(ValueError):
+        MigrateRequest.model_validate({"domain": NEW, "verify_http": True})

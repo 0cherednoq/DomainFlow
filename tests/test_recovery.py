@@ -221,3 +221,110 @@ async def test_optional_failure_does_not_claim_success() -> None:
     )
     assert result.status == "partial" and len(result.sites) == 2
     assert result.sites[0].ready and not result.sites[1].ready
+
+
+@pytest.mark.asyncio
+async def test_disconnect_detects_wildcard_even_after_prior_removal() -> None:
+    dns = Memory(OLD, A.model_copy(update={"name": "*.old.test"}))
+    checks = Probe()
+    checks.fail.add("www.old.test")
+    flow = DomainFlow(dns=dns, checks=checks, clock=Time(), timing=Timing(step=5))
+    res = await flow.disconnect(OLD, hosts=("www",))
+    assert res.status == "action_required" and res.reason == "timeout"
+    assert checks.log == ["www.old.test"] and not dns.log
+    checks.fail.clear()
+    assert (await flow.run(flow.resume(res.operation))).status == "succeeded"
+
+
+@pytest.mark.asyncio
+async def test_no_writes_to_formerly_active_zone_and_no_false_success() -> None:
+    dns, checks = Memory(), Probe()
+    flow = DomainFlow(dns=dns, checks=checks)
+    plan = await flow.plan(ConnectRequest(new=NEW, target=IP))
+    dns.snapshot = dns.snapshot.model_copy(
+        update={"zone": dns.snapshot.zone.model_copy(update={"active": False})}
+    )
+    result = await flow.apply(plan)
+    assert not dns.log and result.reason == "stale_plan"
+    dns = Memory()
+    flow = DomainFlow(dns=dns, checks=checks)
+    from domainflow import MigrateRequest
+
+    plan = await flow.plan(MigrateRequest(domain=NEW))
+    checks.parent = checks.parent.model_copy(update={"nameservers": ("unexpected.ns.test",)})
+    assert (await flow.apply(plan)).reason == "stale_plan"
+
+
+@pytest.mark.asyncio
+async def test_registrar_can_disable_old_dns_immediately_after_acceptance() -> None:
+    from tests.test_migration import DelayedRegistrar, initial_zones
+
+    target, source, checks = initial_zones()
+
+    class Disabling(DelayedRegistrar):
+        async def set_nameservers(self, domain: str, nameservers: tuple[str, ...]) -> None:
+            await super().set_nameservers(domain, nameservers)
+            source.exists = False
+
+    flow = DomainFlow(
+        dns=target,
+        checks=checks,
+        source_dns=source,
+        registrar=Disabling(checks, target),
+        clock=Time(),
+    )
+    from domainflow import MigrateRequest
+
+    plan = await flow.plan(MigrateRequest(domain=NEW))
+    op = await flow.advance(await flow.start(plan.confirm(*plan.confirmations)))
+    assert op.status == "waiting" and op.reason == "delegation_pending"
+    assert target.log.count("delegate") == 1
+
+
+@pytest.mark.asyncio
+async def test_noop_policy_change_requires_review() -> None:
+    dns = Memory(NEW, A.model_copy(update={"name": NEW}))
+    flow = DomainFlow(dns=dns, checks=Probe())
+    result = await flow.connect(NEW, target=IP, proxied=True)
+    assert result.reason == "confirmation_required"
+    op = result.operation
+    assert (await flow.run(op.confirm(*op.plan.confirmations))).status == "succeeded"
+    assert not dns.log
+
+
+@pytest.mark.asyncio
+async def test_retry_deadline_precedes_rate_limit_without_losing_success() -> None:
+    class Web(Probe):
+        async def http(self, name: str) -> bool:
+            if len(self.log) == 1:
+                self.log.append("limited")
+                raise DomainFlowError("rate_limit", retryable=True, retry_after=120)
+            return await super().http(name)
+
+    clock = Time()
+    checks = Web()
+    flow = DomainFlow(
+        dns=Memory(), checks=checks, clock=clock, timing=Timing(retry=5, step=10, operation=15)
+    )
+    result = await flow.connect(NEW, target=IP, verify_http=True)
+    assert result.reason == "timeout" and clock.elapsed == 5
+    assert checks.log == [NEW, "limited"]
+    assert result.sites[0].passed == ("dns",)
+    op = flow.resume(result.operation)
+    assert (await flow.advance(op, force=True)).status == "waiting"
+    assert checks.log == [NEW, "limited"]
+    clock.elapsed = 120
+    assert (await flow.run(op)).status == "succeeded"
+    assert checks.log == [NEW, "limited", "http:" + NEW]
+
+
+@pytest.mark.asyncio
+async def test_post_creation_imported_fallback_still_requires_approval() -> None:
+    dns = Memory(NEW, A.model_copy(update={"name": NEW}))
+    dns.exists = False
+    flow = DomainFlow(dns=dns, checks=Probe())
+    res = await flow.connect(NEW, target=IP, proxied=True)
+    assert res.reason == "confirmation_required"
+    saved = Operation.model_validate_json(res.operation.model_dump_json())
+    assert (await flow.run(saved.confirm(*saved.plan.confirmations))).status == "succeeded"
+    assert dns.log == ["create"]

@@ -72,6 +72,7 @@ class Clock(Protocol):
     async def sleep(self, seconds: float) -> None: ...
 
 
+@runtime_checkable
 class Verification(Protocol):
     async def delegation(self, domain: str) -> Delegation: ...
     async def dns(
