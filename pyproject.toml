@@ -36,7 +36,7 @@ source = "vcs"
 packages = ["src/domainflow"]
 
 [tool.hatch.build.targets.sdist]
-include = ["/src/domainflow", "/tests", "/scripts", "/SPEC.md", "/CONTRIBUTING.md"]
+include = ["/src/domainflow", "/tests", "/scripts", "/SPEC.md", "/CONTRIBUTING.md", "/RELEASING.md"]
 
 [dependency-groups]
 dev = [
