@@ -1,0 +1,363 @@
+"""Read-only planning. Keep the old sites and current delegation source separate."""
+
+from dataclasses import dataclass, field
+from datetime import datetime
+from hashlib import sha256
+
+from domainflow.models import (
+    Access,
+    Change,
+    ChangeSet,
+    DomainFlowError,
+    Record,
+    Snapshot,
+    Zone,
+    within,
+)
+from domainflow.models.operation import Phase, Plan, Step
+from domainflow.models.requests import (
+    DisconnectRequest,
+    MigrateRequest,
+    ReplaceRequest,
+    Request,
+    Sites,
+    Target,
+    expand,
+)
+from domainflow.ports import Activator, Delegator, ZoneCreator
+from domainflow.services.records import apply_local, cleanup_diff, copy_sites, diff
+from domainflow.services.records_plan import SITES, references
+
+from .resources import Context, DelegationService, Zones, allowed, require
+
+
+def _desired(req: Sites, old: Snapshot | None) -> tuple[Record, ...]:
+    target = req.target
+    records: list[Record] = []
+    if isinstance(target, tuple):
+        records.extend(target)
+    elif target is not None:
+        value = target if isinstance(target, Target) else Target(content=str(target))
+        records.extend(
+            Record(name=name, type=require(value.type), content=value.content)
+            for name in req.destinations
+        )
+    provided = {r.name for r in records}
+    if isinstance(req, ReplaceRequest) and len(provided) < len(req.pairs):
+        pairs = tuple(
+            p.model_copy(update={"required": False}) if p.new in provided else p for p in req.pairs
+        )
+        records.extend(
+            r for r in copy_sites(require(old, "missing_target"), pairs) if r.name not in provided
+        )
+    elif len(provided) < len(req.destinations):
+        raise DomainFlowError("missing_target")
+    return tuple(
+        r.model_copy(
+            update={
+                "ttl": req.ttl if req.ttl is not None else r.ttl,
+                "proxied": req.proxied if req.proxied is not None else r.proxied,
+            }
+        )
+        for r in records
+    )
+
+
+async def _sites(ctx: Context, p: Plan, req: Sites) -> Plan:
+    old = None
+    cleanup = None
+    error = None
+    if isinstance(req, ReplaceRequest):
+        if req.target is None or isinstance(req.target, tuple) or not req.keep_old_records:
+            try:
+                old = await Zones(ctx, ctx.old).read(req.old)
+            except DomainFlowError as exc:
+                if req.target is None:
+                    raise
+                error = exc.code
+        if old and not req.keep_old_records:
+            cleanup = cleanup_diff(old, tuple(pair.old for pair in req.pairs))
+    wanted = _desired(req, old)
+    warnings = tuple(
+        f"old_dependency:{r.content}"
+        for r in wanted
+        if isinstance(req, ReplaceRequest) and r.type == "CNAME" and within(r.content, req.old)
+    )
+    return p.model_copy(
+        update={
+            "desired": wanted,
+            "old": old,
+            "cleanup": cleanup,
+            "cleanup_error": error
+            if isinstance(req, ReplaceRequest) and not req.keep_old_records
+            else None,
+            "warnings": warnings,
+        }
+    )
+
+
+async def _transfer(ctx: Context, p: Plan) -> Plan:
+    parent = require(p.parent)
+    zone = require(p.zone)
+    target = require(p.target)
+    dns = require(ctx.dns)
+    source = None
+    preserve = None
+    if parent.nameservers:
+        source = await Zones(ctx, require(ctx.source, "source_required")).read(p.domain)
+        if (
+            source.zone.name != p.domain
+            or not source.zone.active
+            or source.zone.nameservers != parent.nameservers
+        ):
+            raise DomainFlowError("source_mismatch")
+        if source.risks:
+            raise DomainFlowError(source.risks[0])
+        preserve = diff(target, source.records, dns.capabilities, preserve=True)
+    reg = ctx.registrar
+    if not dns.capabilities.min_ns <= len(zone.nameservers) <= dns.capabilities.max_ns:
+        raise DomainFlowError("invalid_nameservers")
+    warnings = list(p.warnings)
+    if reg and reg.provider.lower() == "namecheap":
+        warnings.extend(("email_forwarding", "url_forwarding", "dynamic_dns"))
+    registration = None
+    before: tuple[str, ...] = ()
+    if reg and isinstance(reg, Delegator):
+        service = DelegationService(ctx)
+        registration = await service.get(p.domain)
+        before = await service.get_nameservers(p.domain)
+        if before != zone.nameservers:
+            allowed(registration.access)
+            if registration.access == Access.UNKNOWN:
+                warnings.append("registrar_access_unknown")
+    return p.model_copy(
+        update={
+            "source": source,
+            "preserve": preserve,
+            "registration": registration,
+            "registrar_ns": before,
+            "registrar_provider": reg.provider if reg else None,
+            "registrar_account": reg.account_id if reg else None,
+            "warnings": tuple(warnings),
+        }
+    )
+
+
+def _after(changes: ChangeSet) -> Snapshot:
+    current = changes.snapshot
+    for change in changes.changes:
+        current = apply_local(current, change)
+    return current
+
+
+def _creation(ctx: Context, p: Plan) -> Plan:
+    dns = require(ctx.dns)
+    if not isinstance(dns, ZoneCreator) or not dns.account_id:
+        raise DomainFlowError("zone_creation_unavailable")
+    allowed(dns.create_access)
+    warnings = (*p.warnings, "refresh_after_creation")
+    if dns.create_access == Access.UNKNOWN:
+        warnings += ("access_unknown",)
+    return p.model_copy(update={"warnings": warnings})
+
+
+async def _prepare(ctx: Context, p: Plan) -> Plan:
+    dns = require(ctx.dns)
+    zones = Zones(ctx, dns)
+    req = p.request
+    if isinstance(req, DisconnectRequest):
+        old = await zones.read(req.domain)
+        cleanup = cleanup_diff(old, expand(req.domain, req.hosts))
+        return p.model_copy(update={"old": old, "cleanup": cleanup, "zone": old.zone})
+    if isinstance(req, Sites):
+        p = await _sites(ctx, p, req)
+    zone = await zones.covering(p.domain)
+    if isinstance(req, MigrateRequest) and zone and zone.name != p.domain:
+        raise DomainFlowError("wrong_zone")
+    domain = zone.name if zone else p.domain
+    parent = await DelegationService(ctx).inspect(domain)
+    if parent.registered is False:
+        raise DomainFlowError("unregistered")
+    if parent.source != "parent" or (not parent.nameservers and parent.registered is not True):
+        raise DomainFlowError("delegation_unknown")
+    p = p.model_copy(update={"domain": domain, "zone": zone, "parent": parent})
+    if not zone:
+        return _creation(ctx, p)
+    target = await zones.snapshot(zone)
+    p = p.model_copy(update={"target": target})
+    if not zone.nameservers:
+        raise DomainFlowError("invalid_nameservers")
+    if parent.nameservers != zone.nameservers:
+        p = await _transfer(ctx, p)
+    if isinstance(req, Sites):
+        p = _publish(ctx, p, req, target)
+    return p
+
+
+def _publish(ctx: Context, p: Plan, req: Sites, target: Snapshot) -> Plan:
+    dns = require(ctx.dns)
+    base = _after(p.preserve) if p.preserve else target
+    publish = diff(base, p.desired, dns.capabilities)
+    final = _after(publish)
+    expected = tuple(
+        r
+        for r in final.records
+        if r.name in req.destinations
+        and r.type in SITES
+        and any(d.name == r.name for d in p.desired)
+    )
+    p = p.model_copy(update={"publish": publish, "desired": expected})
+    if p.cleanup and any(
+        c.before and references(r, c.before.name) for c in p.cleanup.changes for r in final.records
+    ):
+        cleanup = p.cleanup.model_copy(update={"blockers": (*p.cleanup.blockers, "shared_record")})
+        p = p.model_copy(update={"cleanup": cleanup})
+    return p
+
+
+@dataclass
+class Graph:
+    created: datetime
+    steps: list[Step] = field(default_factory=list)
+    dependencies: tuple[str, ...] = ()
+
+    def add(
+        self,
+        group: Phase,
+        name: str,
+        *,
+        role: str = "dns",
+        change: Change | None = None,
+        ns: tuple[str, ...] = (),
+        required: bool = True,
+    ) -> None:
+        key = f"{group}:{name}"
+        if change:
+            key += ":" + sha256(change.model_dump_json().encode()).hexdigest()[:16]
+        self.steps.append(
+            Step(
+                id=key,
+                group=group,
+                name=name,
+                role=role,
+                dependencies=self.dependencies,
+                created_at=self.created,
+                change=change,
+                expected_ns=ns,
+                required=required,
+            )
+        )
+        self.dependencies = (key,)
+
+    def writes(self, group: Phase, changes: ChangeSet | None) -> None:
+        if changes:
+            for change in changes.changes:
+                self.add(
+                    group,
+                    require(change.before or change.after).name,
+                    change=change,
+                    role="old_dns" if group == "old.cleanup" else "dns",
+                )
+
+    def sites(self, req: Sites) -> None:
+        required = {p.new: p.required for p in req.pairs} if isinstance(req, ReplaceRequest) else {}
+        previous = self.dependencies
+        start = len(self.steps)
+        for name in req.destinations:
+            self.dependencies = previous
+            self.add("site.verify", name, role="checks", required=required.get(name, True))
+        self.dependencies = tuple(s.id for s in self.steps[start:])
+
+
+def _routing(ctx: Context, g: Graph, p: Plan, zone: Zone) -> Plan:
+    req = p.request
+    if isinstance(req, DisconnectRequest):
+        return p
+    changing = require(p.parent).nameservers != zone.nameservers
+    early = (
+        changing and req.create_records_before_ns and require(ctx.dns).capabilities.early_records
+    )
+    g.writes("dns.preserve", p.preserve)
+    if early:
+        g.writes("dns.publish", p.publish)
+    if changing:
+        if p.registrar_ns != zone.nameservers:
+            g.add("registrar.delegate", p.domain, role="registrar", ns=zone.nameservers)
+            if p.registration:
+                digest = sha256(p.model_dump_json().encode()).hexdigest()
+                p = p.model_copy(update={"confirmations": (f"delegate:{p.domain}:{digest}",)})
+        g.add("delegation.wait", p.domain, role="checks", ns=zone.nameservers)
+    if changing or not zone.active:
+        if isinstance(require(ctx.dns), Activator):
+            g.add("dns.activate", p.domain)
+        g.add("dns.wait_active", p.domain)
+    if not early:
+        g.writes("dns.publish", p.publish)
+    if isinstance(req, Sites):
+        g.sites(req)
+    return p
+
+
+def graph(ctx: Context, p: Plan) -> Plan:
+    g = Graph(p.created_at)
+    g.add("domain.inspect", p.domain)
+    if p.zone:
+        p = _routing(ctx, g, p, p.zone)
+    elif not p.blockers:
+        g.add("dns.ensure_zone", p.domain)
+    if not p.zone:
+        return p.model_copy(update={"steps": tuple(g.steps)})
+    g.writes("old.cleanup", p.cleanup)
+    if p.cleanup:
+        for name in dict.fromkeys(c.before.name for c in p.cleanup.changes if c.before):
+            g.add("old.verify", name, role="checks")
+    if p.cleanup_error or (p.cleanup and p.cleanup.blockers):
+        g.add("old.cleanup", p.domain, role="old_dns")
+    return _review(p, g)
+
+
+def _review(p: Plan, g: Graph) -> Plan:
+    warnings = list(p.warnings)
+    confirmations = list(p.confirmations)
+    blockers = list(p.blockers)
+    if (
+        p.parent
+        and p.zone
+        and p.parent.nameservers != p.zone.nameservers
+        and p.parent.ds is not False
+    ):
+        warnings.append("dnssec")
+    for changeset in (p.preserve, p.publish, p.cleanup):
+        if changeset:
+            warnings.extend(changeset.warnings)
+            confirmations.extend(changeset.confirmations)
+            if changeset is not p.cleanup:
+                blockers.extend(changeset.blockers)
+    return p.model_copy(
+        update={
+            "steps": tuple(g.steps),
+            "warnings": tuple(warnings),
+            "confirmations": tuple(confirmations),
+            "blockers": tuple(blockers),
+        }
+    )
+
+
+async def plan(ctx: Context, request: Request) -> Plan:
+    domain = request.new if isinstance(request, Sites) else request.domain
+    dns = ctx.dns
+    initial = Plan(
+        request=request,
+        domain=domain,
+        created_at=ctx.clock.now(),
+        provider=dns.provider if dns else "",
+        account_id=dns.account_id if dns else "",
+        create_access=dns.create_access if dns else Access.UNKNOWN,
+    )
+    try:
+        prepared = await _prepare(ctx, initial)
+    except DomainFlowError as error:
+        if error.retryable:
+            raise
+        prepared = initial.model_copy(update={"blockers": (error.code,)})
+    return graph(ctx, prepared).sealed()

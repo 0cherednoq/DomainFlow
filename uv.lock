@@ -516,6 +516,15 @@ wheels = [
 ]
 
 [[package]]
+name = "dnspython"
+version = "2.9.2"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/76/49/900383b471c645a3c397f47b3211d1fcecb3a540c98f683494cdf86b33de/dnspython-2.9.2.tar.gz", hash = "sha256:8d4d39a513e649d634004ce4d39ade2352efcea472a0247535a5c2d18a9d7ba9", size = 455484, upload-time = "2026-11-03T23:56:53.601Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/1e/0c/5346358b3a20275d256978c35203ddc2c8617f78c1b23795b79ba22ced6d/dnspython-2.9.2-py3-none-any.whl", hash = "sha256:af15f7d385a6ae2fb35a796fde2138004c8c42c7389090e2addc83e3b3340fd8", size = 360455, upload-time = "2026-11-03T23:56:52.088Z" },
+]
+
+[[package]]
 name = "docutils"
 version = "0.23.2"
 source = { registry = "https://pypi.org/simple" }
@@ -531,11 +540,17 @@ dependencies = [
     { name = "pydantic" },
 ]
 
+[package.optional-dependencies]
+checks = [
+    { name = "dnspython" },
+]
+
 [package.dev-dependencies]
 dev = [
     { name = "actionlint-py" },
     { name = "check-wheel-contents" },
     { name = "deptry" },
+    { name = "dnspython" },
     { name = "import-linter" },
     { name = "mypy" },
     { name = "poethepoet" },
@@ -550,13 +565,18 @@ dev = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "pydantic", specifier = ">=2.10,<3" }]
+requires-dist = [
+    { name = "dnspython", marker = "extra == 'checks'", specifier = ">=2.7,<3" },
+    { name = "pydantic", specifier = ">=2.10,<3" },
+]
+provides-extras = ["checks"]
 
 [package.metadata.requires-dev]
 dev = [
     { name = "actionlint-py", specifier = ">=1.7" },
     { name = "check-wheel-contents", specifier = ">=0.6" },
     { name = "deptry", specifier = ">=0.23" },
+    { name = "dnspython", specifier = ">=2.7,<3" },
     { name = "import-linter", specifier = ">=2.5,<3" },
     { name = "mypy", specifier = ">=1.15" },
     { name = "poethepoet", specifier = ">=0.32" },
@@ -780,7 +800,7 @@ name = "librt"
 version = "0.17.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "mypy-extensions" },
+    { name = "mypy-extensions", marker = "python_full_version < '3.15' or platform_python_implementation != 'PyPy'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/ed/82/9b31a8cd0fe33fde43132f43d2dab766976afc0d3d0763ea6082c4385b22/librt-0.17.0.tar.gz", hash = "sha256:fd18d1f708f78577556a7d76505048b9e3ad6ff61b8d9c91616a5a3f1e6c770b", size = 240190, upload-time = "2026-11-19T14:10:49.327Z" }
 wheels = [

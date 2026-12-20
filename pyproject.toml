@@ -24,6 +24,9 @@ classifiers = [
 ]
 dependencies = ["pydantic>=2.10,<3"]
 
+[project.optional-dependencies]
+checks = ["dnspython>=2.7,<3"]
+
 [project.urls]
 Repository = "https://github.com/0cherednoq/domainflow"
 Issues = "https://github.com/0cherednoq/domainflow/issues"
@@ -40,6 +43,7 @@ include = ["/src/domainflow", "/tests", "/scripts", "/SPEC.md", "/CONTRIBUTING.m
 
 [dependency-groups]
 dev = [
+    "dnspython>=2.7,<3",
     "actionlint-py>=1.7",
     "check-wheel-contents>=0.6",
     "deptry>=0.23",
@@ -149,4 +153,4 @@ name = "Each provider is independent. Register new adapters explicitly."
 type = "layers"
 containers = ["domainflow.providers"]
 exhaustive = true
-layers = ["cloudflare | namecheap"]
+layers = ["cloudflare | namecheap | checks"]
