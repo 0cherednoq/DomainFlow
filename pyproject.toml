@@ -39,10 +39,18 @@ source = "vcs"
 packages = ["src/domainflow"]
 
 [tool.hatch.build.targets.sdist]
-include = ["/src/domainflow", "/tests", "/scripts", "/SPEC.md", "/CONTRIBUTING.md", "/RELEASING.md"]
+include = [
+    "/src/domainflow", "/tests", "/scripts", "/SPEC.md", "/CONTRIBUTING.md", "/RELEASING.md",
+    "/examples/**/*.py", "/examples/production/.env.example", "/examples/production/README.md",
+]
 
 [dependency-groups]
+examples = [
+    "httpx>=0.28,<1",
+    "pydantic-settings>=2.10,<3",
+]
 dev = [
+    { include-group = "examples" },
     "dnspython>=2.7,<3",
     "actionlint-py>=1.7",
     "check-wheel-contents>=0.6",
@@ -98,7 +106,7 @@ ignore = ["RUF001", "RUF002", "RUF003"]
 
 [tool.mypy]
 python_version = "3.12"
-files = ["src", "scripts", "tests"]
+files = ["src", "scripts", "tests", "examples"]
 strict = true
 warn_unreachable = true
 plugins = ["pydantic.mypy"]
