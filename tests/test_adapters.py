@@ -574,3 +574,139 @@ async def test_namecheap_service_flags_and_partial_responses() -> None:
     with pytest.raises(DomainFlowError, match="unsafe_rewrite"):
         await api.apply_change(snapshot, CHANGE)
     assert len(client.calls) == 3
+
+
+@pytest.mark.parametrize("attribute", ["page", "per_page", "count", "total_count", "total_pages"])
+async def test_cloudflare_rejects_boolean_paging(attribute: str) -> None:
+    data = json.loads(page(A).content)
+    data["result_info"][attribute] = True
+    with pytest.raises(DomainFlowError, match="incomplete_page"):
+        await cf(Client(Response(json.dumps(data).encode()))).read_zone(CF_ZONE)
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        dict(A, zone_id="other"),
+        dict(A, zone_name="other.test"),
+        dict(A, type="MX", content="mail.new.test", priority=True, proxied=False),
+        dict(A, type="TXT", content="test"),
+    ],
+)
+async def test_cloudflare_record_scope_and_settings(row: dict[str, object]) -> None:
+    with pytest.raises(DomainFlowError):
+        await cf(Client(page(row))).read_zone(CF_ZONE)
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        dict(ZONE, type="partial"),
+        dict(ZONE, type="secondary"),
+        dict(ZONE, status="deactivated"),
+        dict(ZONE, paused=True),
+        dict(ZONE, name_servers=[NS[0], NS[0]]),
+    ],
+)
+async def test_cloudflare_unusable_zone_does_not_look_ready(row: dict[str, object]) -> None:
+    with pytest.raises(DomainFlowError):
+        await cf(Client(page(row))).find_zone(NAME)
+
+
+async def test_cloudflare_write_checks_returned_identity_and_errors() -> None:
+    wrong = success({"id": "other"})
+    client = Client(page(A), wrong, wrong, success({"id": "z"}, errors=[{"message": "secret"}]))
+    dns = cf(client)
+    snapshot = await dns.read_zone(CF_ZONE)
+    with pytest.raises(DomainFlowError) as exc:
+        await dns.apply_change(snapshot, Change(before=snapshot.records[0]))
+    assert exc.value.outcome == "unknown"
+    for _ in range(2):
+        with pytest.raises(DomainFlowError) as exc:
+            await dns.delete_zone(CF_ZONE)
+        assert exc.value.outcome == "unknown" and "secret" not in str(exc.value)
+    assert len(client.calls) == 4
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        xml('<DomainDNSGetHostsResult Domain="new.test" IsUsingOurDNS="true"/>' * 2),
+        xml(
+            '<DomainDNSGetHostsResult Domain="new.test" IsUsingOurDNS="true">'
+            "truncated</DomainDNSGetHostsResult>"
+        ),
+        hosts(WWW.replace("/>", ' IsDDNSEnabled="unknown"/>')),
+        hosts(WWW.replace("/>", "><Extra/></Host>")),
+        hosts(WWW.replace('Type="A"', 'Type="MX"')),
+    ],
+)
+async def test_namecheap_ambiguous_hosts_never_authorize_rewrite(response: Response) -> None:
+    client = Client(response)
+    with pytest.raises(DomainFlowError, match="invalid_response"):
+        await nc(client).read_zone(NC_ZONE)
+    assert len(client.calls) == 1
+
+
+async def test_namecheap_mail_mode_must_agree_with_records() -> None:
+    snapshot = await nc(Client(hosts(mode="NONE"))).read_zone(NC_ZONE)
+    assert "namecheap_email" in snapshot.risks
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "<Nameserver>ns1.example.org</Nameserver><Nameserver>NS1.EXAMPLE.ORG.</Nameserver>",
+        "<Nameserver>ns1.example.org</Nameserver><Invalid/>",
+        "<Nameserver>ns1.example.org</Nameserver>",
+    ],
+)
+async def test_namecheap_incomplete_ns_set_is_unknown(body: str) -> None:
+    response = xml(
+        '<DomainDNSGetListResult Domain="new.test" IsUsingOurDNS="true">'
+        f"{body}</DomainDNSGetListResult>"
+    )
+    with pytest.raises(DomainFlowError, match="invalid_response"):
+        await nc(Client(response)).get_nameservers(NAME)
+
+
+@pytest.mark.parametrize("attr", ['User="unrelated"', 'IsLocked="unknown"', 'IsExpired="1"'])
+async def test_namecheap_checks_owner_and_access_evidence(attr: str) -> None:
+    listing = xml(
+        f'<DomainGetListResult><Domain Name="new.test" {attr}/></DomainGetListResult>'
+        "<Paging><CurrentPage>1</CurrentPage><PageSize>100</PageSize><TotalItems>1</TotalItems>"
+        "</Paging>"
+    )
+    with pytest.raises(DomainFlowError):
+        await nc(Client(listing)).list_domains()
+
+
+async def test_bad_provider_data_does_not_attach_raw_exceptions() -> None:
+    for dns, zone in (
+        (cf(Client(page(dict(A, content="secret")))), CF_ZONE),
+        (nc(Client(hosts(WWW.replace('TTL="1800"', 'TTL="secret"')))), NC_ZONE),
+    ):
+        with pytest.raises(DomainFlowError) as exc:
+            await dns.read_zone(zone)
+        assert exc.value.__context__ is None
+        assert "secret" not in exc.value.failure("step").model_dump_json()
+
+
+async def test_cloudflare_duplicate_json_result_does_not_hide_records() -> None:
+    payload = page(total=0).content.replace(b'"result": []', b'"result": [{}], "result": []')
+    with pytest.raises(DomainFlowError, match="invalid_response"):
+        await cf(Client(Response(payload))).read_zone(CF_ZONE)
+
+
+async def test_namecheap_conflicting_paging_and_command() -> None:
+    listing = xml(
+        "<DomainGetListResult/><Paging><CurrentPage>1</CurrentPage><PageSize>100</PageSize>"
+        "<TotalItems>0</TotalItems><TotalItems>1</TotalItems></Paging>"
+    )
+    with pytest.raises(DomainFlowError, match="incomplete_page"):
+        await nc(Client(listing)).list_domains()
+    wrong = hosts().content.replace(
+        b"<CommandResponse>", b'<CommandResponse Type="namecheap.domains.dns.getList">'
+    )
+    with pytest.raises(DomainFlowError, match="invalid_response"):
+        await nc(Client(Response(wrong))).read_zone(NC_ZONE)

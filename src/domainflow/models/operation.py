@@ -9,6 +9,7 @@ from pydantic import Field, model_validator
 
 from .dns import (
     Access,
+    Capabilities,
     Change,
     ChangeSet,
     Delegation,
@@ -21,7 +22,7 @@ from .dns import (
     Value,
     Zone,
 )
-from .requests import Request
+from .requests import Request, Sites
 
 type Status = Literal[
     "planned",
@@ -42,9 +43,11 @@ type Phase = Literal[
     "dns.activate",
     "dns.wait_active",
     "site.verify",
+    "old.inspect",
     "old.cleanup",
     "old.verify",
     "domain.inspect",
+    "domain.retry",
 ]
 
 
@@ -86,6 +89,7 @@ class Step(Value):
     actual_ns: tuple[str, ...] = ()
     passed: tuple[str, ...] = ()
     outcome: Outcome | None = None
+    created_zone: Zone | None = None
 
     def definition(self) -> tuple[object, ...]:
         return (
@@ -108,6 +112,7 @@ class Plan(Value):
     provider: str
     account_id: str
     create_access: Access = Access.UNKNOWN
+    capabilities: Capabilities | None = None
     zone: Zone | None = None
     target: Snapshot | None = None
     source: Snapshot | None = None
@@ -122,6 +127,8 @@ class Plan(Value):
     publish: ChangeSet | None = None
     cleanup: ChangeSet | None = None
     cleanup_error: str | None = None
+    cleanup_not_before: datetime | None = None
+    inspection_error: Failure | None = None
     steps: tuple[Step, ...] = ()
     warnings: tuple[str, ...] = ()
     blockers: tuple[str, ...] = ()
@@ -179,14 +186,80 @@ class Operation(Value):
     def graph(self) -> Self:
         return self.validate_state()
 
+    @staticmethod
+    def _snapshot(expected: Snapshot | None, current: Snapshot | None) -> None:
+        if expected is None or current is None:
+            if expected is not current:
+                raise ValueError("Missing or unexpected zone")
+            return
+        a, b = expected.zone, current.zone
+        if (a.id, a.name, a.account_id, a.provider, a.nameservers) != (
+            b.id,
+            b.name,
+            b.account_id,
+            b.provider,
+            b.nameservers,
+        ):
+            raise ValueError("Zone identity changed in checkpoint")
+
+    def _progress(self) -> None:
+        done = set[str]()
+        for step in self.steps:
+            if step.status in {"cancelled", "pending"}:
+                continue
+            if not done.issuperset(step.dependencies):
+                raise ValueError("Unmet dependencies in checkpoint")
+            if step.status == "skipped" and (
+                step.group not in {"old.verify", "old.cleanup"}
+                or step.reason != "optional_not_ready"
+            ):
+                raise ValueError("Unexpected skipped action")
+            if step.status == "failed" and step.required:
+                raise ValueError("Invalid failure in checkpoint")
+            if step.status == "succeeded":
+                self._completion(step)
+            if step.status in {"succeeded", "skipped", "failed"}:
+                done.add(step.id)
+        if self.status == "succeeded" and len(done) != len(self.steps):
+            raise ValueError("Unfinished operation")
+
+    def _completion(self, step: Step) -> None:
+        if not step.completed_at or not step.started_at or not step.attempts:
+            raise ValueError("Missing evidence of completion")
+        if step.group != "site.verify":
+            return
+        req = self.plan.request
+        if not isinstance(req, Sites):
+            raise ValueError("Unexpected verification")
+        expected = {
+            name
+            for name, enabled in (
+                ("dns", req.verify_dns),
+                ("http", req.verify_http),
+                ("https", req.verify_https),
+            )
+            if enabled
+        }
+        if set(step.passed) != expected:
+            raise ValueError("Missing verification criteria")
+
     def validate_state(self) -> Self:
         self.plan.check()
+        self._progress()
+        self._snapshot(self.plan.old, self.old)
+        self._snapshot(self.plan.target, self.current)
         if tuple(s.definition() for s in self.steps) != tuple(
             s.definition() for s in self.plan.steps
         ):
             raise ValueError("Unexpected execution graph")
-        if self.intent and not any(s.id == self.intent for s in self.steps):
-            raise ValueError("Unknown intent")
+        if self.intent:
+            active = next(
+                (s for s in self.steps if s.status not in {"succeeded", "skipped", "failed"}), None
+            )
+            if not active or active.id != self.intent:
+                raise ValueError("Unknown intent")
+        elif self.outcome is not None:
+            raise ValueError("Outcome without intent")
         return self
 
     def confirm(self, *tokens: str) -> Self:

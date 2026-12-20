@@ -222,3 +222,70 @@ def test_ownership_does_not_survive_identifier_churn() -> None:
     now = zone(B).model_copy(update={"revision": "after"})
     assert cleanup_diff(now, (B.name,), owned=old).confirmations
     assert diff(now, (A,), CAPS, owned=old).confirmations
+
+
+def test_explicit_target_skips_delegated_source_but_remaps_its_alias() -> None:
+    sub = NS.model_copy(update={"name": "sub.old.test"})
+    alias = WWW.model_copy(update={"content": sub.name})
+    pairs = (
+        HostMapping(old=sub.name, new="app.new.test"),
+        HostMapping(old=alias.name, new="www.new.test"),
+    )
+    (copied,) = copy_sites(zone(sub, alias), pairs, provided={"app.new.test"})
+    assert copied.name == "www.new.test" and copied.content == "app.new.test"
+
+
+def test_setting_updates_keep_ids_with_their_routes() -> None:
+    current = zone(A, B.model_copy(update={"id": "first"}))
+    replacement = A.model_copy(update={"content": "203.0.113.22"})
+    requested = tuple(r.model_copy(update={"ttl": 600}) for r in (B, replacement))
+    plan = diff(current, requested, CAPS)
+    assert len(plan.changes) == 2
+    for change in plan.changes:
+        assert change.before and change.after
+        expected = replacement if change.before == A else change.before
+        assert change.after == expected.model_copy(update={"ttl": 600})
+
+
+def test_do_not_duplicate_an_address_with_different_metadata() -> None:
+    other = A.model_copy(update={"id": None, "comment": "also mine"})
+    assert diff(zone(), (A, other), CAPS).blockers
+    assert cleanup_diff(zone(B, B), (B.name,)).blockers
+
+
+def test_ambiguous_identifiers_do_not_prove_ownership() -> None:
+    duplicate_id = B.model_copy(update={"id": A.id, "name": "other.old.test"})
+    snapshot = zone(A, duplicate_id)
+    assert diff(snapshot, (B,), CAPS).blockers
+    assert cleanup_diff(snapshot, (A.name,)).blockers
+    with pytest.raises(DomainFlowError, match="ambiguous_record"):
+        copy_sites(snapshot, (HostMapping(old=A.name, new="new.test"),))
+    incomplete = zone(A).model_copy(update={"complete": False})
+    assert cleanup_diff(zone(A), (A.name,), owned=incomplete).confirmations
+    assert diff(zone(A), (B,), CAPS, owned=incomplete).confirmations
+
+
+def test_no_silent_changes_to_an_address_referenced_by_mail() -> None:
+    mail = MAIL.model_copy(update={"content": A.name})
+    assert diff(zone(mail), (A,), CAPS).blockers
+    # An exact import also imports the dependent service's original route.
+    assert not diff(zone(mail), (mail, A), CAPS, preserve=True).blockers
+    text = TXT.model_copy(update={"name": A.name})
+    assert not diff(zone(mail, A), (A, text), CAPS).blockers
+
+
+def test_mail_must_not_inherit_an_unrelated_target_address_on_import() -> None:
+    server = A.model_copy(update={"name": MAIL.content})
+    wildcard = A.model_copy(update={"name": "*.old.test"})
+    for target in (server, wildcard):
+        assert diff(zone(target), (MAIL,), CAPS, preserve=True).blockers
+    assert diff(zone(MAIL), (server,), CAPS, preserve=True).blockers
+    assert not diff(zone(server), (MAIL, server), CAPS, preserve=True).blockers
+    external = MAIL.model_copy(update={"content": "mail.example.org"})
+    assert not diff(zone(wildcard), (external,), CAPS, preserve=True).blockers
+
+
+def test_delegated_subzone_is_not_a_site_candidate_for_cleanup() -> None:
+    sub = NS.model_copy(update={"name": "child.old.test"})
+    glue = A.model_copy(update={"name": "ns.child.old.test"})
+    assert cleanup_diff(zone(glue, sub), (glue.name,)).blockers

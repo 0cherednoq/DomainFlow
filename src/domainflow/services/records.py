@@ -1,9 +1,30 @@
 """DNS record operations and plans."""
 
-from domainflow.models import Access, Change, ChangeSet, DomainFlowError, Record, Snapshot, Zone
+from collections import Counter
+
+from domainflow.models import (
+    Access,
+    Change,
+    ChangeSet,
+    Delegation,
+    DomainFlowError,
+    Record,
+    Snapshot,
+    Zone,
+)
 from domainflow.ports import DNS, RecordWriter, Verification
 
-from .records_plan import SITES, apply_local, cleanup_diff, copy_sites, diff, matches, same_zone
+from .records_plan import (
+    SITES,
+    apply_local,
+    boundary,
+    cleanup_diff,
+    copy_sites,
+    diff,
+    matches,
+    require_snapshot,
+    same_zone,
+)
 
 __all__ = ["Records", "apply_local", "cleanup_diff", "copy_sites", "diff", "matches"]
 
@@ -23,6 +44,8 @@ def _check_before(current: Snapshot, expected: Snapshot) -> None:
         raise DomainFlowError("access_denied", resource=current.zone.name)
     if (
         not matches(current, expected)
+        or Counter(current.records) != Counter(expected.records)
+        or current.zone.active != expected.zone.active
         or current.revision != expected.revision
         or current.zone.revision != expected.zone.revision
         or current.zone.access != expected.zone.access
@@ -50,11 +73,15 @@ class Records:
     async def snapshot(self, zone: Zone) -> Snapshot:
         if (zone.provider, zone.account_id) != (self.dns.provider, self.dns.account_id):
             raise DomainFlowError("stale_plan", resource=zone.name)
-        value = await self.dns.read_zone(zone)
+        try:
+            value = await self.dns.read_zone(zone)
+        except OSError:
+            raise DomainFlowError(
+                "network_error", role="dns", resource=zone.name, retryable=True
+            ) from None
+        require_snapshot(value)
         if not same_zone(value.zone, zone):
             raise DomainFlowError("stale_plan", resource=zone.name)
-        if not value.complete:
-            raise DomainFlowError("incomplete_snapshot", resource=zone.name)
         return value
 
     async def list(self, zone: Zone) -> tuple[Record, ...]:
@@ -70,8 +97,11 @@ class Records:
 
     async def discover(self, zone: Zone) -> tuple[Record, ...]:
         """Return explicit site candidates for review. No wildcard expansion."""
+        snapshot = await self.snapshot(zone)
         return tuple(
-            r for r in await self.list(zone) if r.type in SITES and not r.name.startswith("*.")
+            r
+            for r in snapshot.records
+            if r.type in SITES and not r.name.startswith("*.") and not boundary(snapshot, r.name)
         )
 
     def diff(
@@ -88,18 +118,23 @@ class Records:
 
     def _review(self, plan: ChangeSet, target: Snapshot, owned: Snapshot | None) -> ChangeSet:
         """Check serialized changes independently of caller-supplied approval fields."""
-        records = _targets(target, plan.changes)
-        reviewed = self.diff(plan.snapshot, records, owned=owned)
-        cleanup_requested = any(token.startswith("cleanup:") for token in plan.confirmations)
-        if reviewed.changes == plan.changes and not cleanup_requested:
-            return reviewed
+        if plan.preservation is not None:
+            review = self.diff(plan.snapshot, plan.preservation, preserve=True)
+            if review.changes != plan.changes:
+                raise DomainFlowError("stale_plan", resource=target.zone.name)
+            return review
         removed = tuple(c.before for c in plan.changes if c.before and c.after is None)
-        if len(removed) == len(plan.changes):
+        replacing = any(token.startswith("replace:") for token in plan.confirmations)
+        if len(removed) == len(plan.changes) and not replacing:
             cleanup = cleanup_diff(
                 plan.snapshot, tuple(r.name for r in removed), owned=owned, selected=removed
             )
             if cleanup.changes == plan.changes:
                 return cleanup
+        records = _targets(target, plan.changes)
+        reviewed = self.diff(plan.snapshot, records, owned=owned)
+        if reviewed.changes == plan.changes:
+            return reviewed
         raise DomainFlowError("stale_plan", resource=target.zone.name)
 
     async def _readback(self, zone: Zone) -> Snapshot:
@@ -137,6 +172,16 @@ class Records:
         self, plan: ChangeSet, *, confirmations: tuple[str, ...] = (), owned: Snapshot | None = None
     ) -> Snapshot:
         """Revalidate each mutation. A lost response never triggers a blind retry."""
+        return await self._apply(plan, confirmations, owned)
+
+    async def _apply(
+        self,
+        plan: ChangeSet,
+        confirmations: tuple[str, ...],
+        owned: Snapshot | None,
+        *,
+        cleanup_checks: Verification | None = None,
+    ) -> Snapshot:
         if plan.blockers:
             raise DomainFlowError(plan.blockers[0], resource=plan.snapshot.zone.name)
         target = plan.snapshot
@@ -153,10 +198,37 @@ class Records:
             raise DomainFlowError(review.blockers[0], resource=current.zone.name)
         if (set(plan.confirmations) | set(review.confirmations)) - set(confirmations):
             raise DomainFlowError("confirmation_required", resource=current.zone.name)
-        for change in plan.changes:
-            fresh = await self.snapshot(current.zone)
-            _check_before(fresh, current)
-            current = await self._write(fresh, change)
+        return await self._commit(current, plan, cleanup_checks)
+
+    async def _commit(
+        self, current: Snapshot, plan: ChangeSet, cleanup_checks: Verification | None
+    ) -> Snapshot:
+        capabilities = self.dns.capabilities
+        for index, change in enumerate(plan.changes):
+            try:
+                if cleanup_checks is not None:
+                    await _authority(cleanup_checks, current.zone)
+                fresh = await self.snapshot(current.zone)
+                _check_before(fresh, current)
+                if (
+                    fresh.zone.access != plan.snapshot.zone.access
+                    or fresh.zone.active != plan.snapshot.zone.active
+                    or self.dns.capabilities != capabilities
+                ):
+                    raise DomainFlowError("stale_plan", resource=current.zone.name)
+                current = await self._write(fresh, change)
+            except DomainFlowError as exc:
+                if not index or exc.outcome != "not_applied":
+                    raise
+                raise DomainFlowError(
+                    exc.code,
+                    provider=exc.provider,
+                    role=exc.role,
+                    resource=exc.resource,
+                    retryable=exc.retryable,
+                    retry_after=exc.retry_after,
+                    outcome="partial",
+                ) from None
         return current
 
     async def sync(
@@ -246,15 +318,31 @@ class Records:
             raise DomainFlowError("inactive_zone", resource=authority.name)
         if not authority.nameservers:
             raise DomainFlowError("invalid_nameservers", resource=authority.name)
-        result = await self.apply(plan, confirmations=confirmations, owned=owned)
+        result = await self._apply(plan, confirmations, owned, cleanup_checks=self._checks)
         # On a retry the provider may have no rows left while a wildcard still answers.
         for name in dict.fromkeys(names):
             try:
+                await _authority(self._checks, result.zone)
                 absent = await self._checks.dns(name, (), result.zone.nameservers)
             except (DomainFlowError, OSError):
                 absent = False
-            if not absent:
+            if absent is not True:
                 raise DomainFlowError(
                     "cleanup_pending", resource=name, role="verification", outcome="applied"
                 )
         return result
+
+
+async def _authority(checks: Verification, zone: Zone) -> None:
+    try:
+        parent = await checks.delegation(zone.name)
+    except OSError:
+        raise DomainFlowError("network_error", role="verification", retryable=True) from None
+    if (
+        not isinstance(parent, Delegation)
+        or not zone.active
+        or parent.source != "parent"
+        or parent.registered is False
+        or parent.nameservers != zone.nameservers
+    ):
+        raise DomainFlowError("stale_plan", resource=zone.name)

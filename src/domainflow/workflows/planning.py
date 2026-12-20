@@ -1,7 +1,7 @@
 """Read-only planning. Keep the old sites and current delegation source separate."""
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from hashlib import sha256
 
 from domainflow.models import (
@@ -44,12 +44,7 @@ def _desired(req: Sites, old: Snapshot | None) -> tuple[Record, ...]:
         )
     provided = {r.name for r in records}
     if isinstance(req, ReplaceRequest) and len(provided) < len(req.pairs):
-        pairs = tuple(
-            p.model_copy(update={"required": False}) if p.new in provided else p for p in req.pairs
-        )
-        records.extend(
-            r for r in copy_sites(require(old, "missing_target"), pairs) if r.name not in provided
-        )
+        records.extend(copy_sites(require(old, "missing_target"), req.pairs, provided=provided))
     elif len(provided) < len(req.destinations):
         raise DomainFlowError("missing_target")
     return tuple(
@@ -63,18 +58,37 @@ def _desired(req: Sites, old: Snapshot | None) -> tuple[Record, ...]:
     )
 
 
+def copies_sites(req: Sites) -> bool:
+    return isinstance(req, ReplaceRequest) and (
+        req.target is None
+        or (
+            isinstance(req.target, tuple)
+            and not set(req.destinations) <= {r.name for r in req.target}
+        )
+    )
+
+
 async def _sites(ctx: Context, p: Plan, req: Sites) -> Plan:
     old = None
     cleanup = None
     error = None
+    not_before = None
     if isinstance(req, ReplaceRequest):
-        if req.target is None or isinstance(req.target, tuple) or not req.keep_old_records:
+        if copies_sites(req) or not req.keep_old_records:
             try:
                 old = await Zones(ctx, ctx.old).read(req.old)
             except DomainFlowError as exc:
-                if req.target is None:
+                if copies_sites(req):
                     raise
                 error = exc.code
+                if exc.retry_after:
+                    not_before = ctx.clock.now() + timedelta(seconds=exc.retry_after)
+        if (
+            old
+            and copies_sites(req)
+            and not await DelegationService(ctx).verify(old.zone.name, old.zone.nameservers)
+        ):
+            raise DomainFlowError("source_mismatch")
         if old and not req.keep_old_records:
             cleanup = cleanup_diff(old, tuple(pair.old for pair in req.pairs))
     wanted = _desired(req, old)
@@ -88,9 +102,8 @@ async def _sites(ctx: Context, p: Plan, req: Sites) -> Plan:
             "desired": wanted,
             "old": old,
             "cleanup": cleanup,
-            "cleanup_error": error
-            if isinstance(req, ReplaceRequest) and not req.keep_old_records
-            else None,
+            "cleanup_error": error,
+            "cleanup_not_before": not_before,
             "warnings": warnings,
         }
     )
@@ -143,7 +156,7 @@ async def _transfer(ctx: Context, p: Plan) -> Plan:
     )
 
 
-def _after(changes: ChangeSet) -> Snapshot:
+def predicted(changes: ChangeSet) -> Snapshot:
     current = changes.snapshot
     for change in changes.changes:
         current = apply_local(current, change)
@@ -212,11 +225,37 @@ def _retained_dependency(cleanup: ChangeSet, final: Snapshot) -> bool:
     )
 
 
+def _settings(req: Sites, row: Record, base: Snapshot) -> Record:
+    """A scalar target only changes the endpoint. Preserve the live RRset policy."""
+    if req.target is None or isinstance(req.target, tuple):
+        return row
+    existing = [r for r in base.records if (r.name, r.type) == (row.name, row.type)]
+    if not existing and row.type in {"A", "AAAA"}:
+        existing = [r for r in base.records if r.name == row.name and r.type in {"A", "AAAA"}]
+    if not existing:
+        return row
+    if (req.ttl is None and len({r.ttl for r in existing}) > 1) or (
+        req.proxied is None and len({r.proxied for r in existing}) > 1
+    ):
+        raise DomainFlowError("ambiguous_settings", resource=row.name)
+    previous = next((r for r in existing if r.content == row.content), existing[0])
+    return row.model_copy(
+        update={
+            "ttl": previous.ttl if req.ttl is None else req.ttl,
+            "proxied": previous.proxied if req.proxied is None else req.proxied,
+            "comment": previous.comment
+            if len(existing) == 1 or row.content == previous.content
+            else None,
+        }
+    )
+
+
 def _publish(ctx: Context, p: Plan, req: Sites, target: Snapshot) -> Plan:
     dns = require(ctx.dns)
-    base = _after(p.preserve) if p.preserve else target
-    publish = diff(base, p.desired, dns.capabilities)
-    final = _after(publish)
+    base = predicted(p.preserve) if p.preserve else target
+    desired = tuple(_settings(req, r, base) for r in p.desired)
+    publish = diff(base, desired, dns.capabilities)
+    final = predicted(publish)
     expected = tuple(
         r
         for r in final.records
@@ -317,7 +356,7 @@ def _routing(ctx: Context, g: Graph, p: Plan, zone: Zone) -> Plan:
     return p
 
 
-def _cleanup_names(request: Request) -> tuple[str, ...]:
+def cleanup_names(request: Request) -> tuple[str, ...]:
     if isinstance(request, DisconnectRequest):
         return expand(request.domain, request.hosts)
     if isinstance(request, ReplaceRequest):
@@ -327,6 +366,9 @@ def _cleanup_names(request: Request) -> tuple[str, ...]:
 
 def graph(ctx: Context, p: Plan) -> Plan:
     g = Graph(p.created_at)
+    if p.inspection_error:
+        g.add("domain.retry", p.domain)
+        return p.model_copy(update={"steps": tuple(g.steps)})
     g.add("domain.inspect", p.domain)
     if p.zone:
         p = _routing(ctx, g, p, p.zone)
@@ -334,13 +376,39 @@ def graph(ctx: Context, p: Plan) -> Plan:
         g.add("dns.ensure_zone", p.domain)
     if not p.zone:
         return p.model_copy(update={"steps": tuple(g.steps)})
+    if p.cleanup_error and isinstance(p.request, ReplaceRequest):
+        g.add("old.inspect", p.request.old, role="old_dns")
+    _cleanup_steps(g, p)
+    return _review(p, g)
+
+
+def _cleanup_steps(g: Graph, p: Plan) -> None:
     g.writes("old.cleanup", p.cleanup)
     if p.cleanup and not p.cleanup.blockers:
-        for name in _cleanup_names(p.request):
+        for name in cleanup_names(p.request):
             g.add("old.verify", name, role="checks")
-    if p.cleanup_error or (p.cleanup and p.cleanup.blockers):
-        g.add("old.cleanup", p.domain, role="old_dns")
-    return _review(p, g)
+    if p.cleanup and p.cleanup.blockers:
+        g.add("old.cleanup", p.cleanup.snapshot.zone.name, role="old_dns")
+
+
+def extend_cleanup(ctx: Context, p: Plan, old: Snapshot, target: Snapshot) -> Plan:
+    """Add a newly accessible old account only after a fresh review of its records."""
+    cleanup = cleanup_diff(old, cleanup_names(p.request))
+    if _retained_dependency(cleanup, target):
+        cleanup = cleanup.model_copy(update={"blockers": (*cleanup.blockers, "shared_record")})
+    extended = p.model_copy(
+        update={
+            "old": old,
+            "cleanup_error": None,
+            "cleanup_not_before": None,
+            "cleanup": cleanup,
+            "warnings": p.warnings + cleanup.warnings,
+            "confirmations": p.confirmations + cleanup.confirmations,
+        }
+    )
+    tail = Graph(ctx.clock.now(), dependencies=(p.steps[-1].id,))
+    _cleanup_steps(tail, extended)
+    return extended.model_copy(update={"steps": (*p.steps, *tail.steps)}).sealed()
 
 
 def _review(p: Plan, g: Graph) -> Plan:
@@ -380,11 +448,16 @@ async def plan(ctx: Context, request: Request) -> Plan:
         provider=dns.provider if dns else "",
         account_id=dns.account_id if dns else "",
         create_access=dns.create_access if dns else Access.UNKNOWN,
+        capabilities=dns.capabilities if dns else None,
     )
     try:
         prepared = await _prepare(ctx, initial)
     except DomainFlowError as error:
         if error.retryable:
-            raise
-        prepared = initial.model_copy(update={"blockers": (error.code,)})
+            failure = error.failure("domain.retry:" + domain)
+            prepared = initial.model_copy(
+                update={"inspection_error": failure, "blockers": (error.code,)}
+            )
+        else:
+            prepared = initial.model_copy(update={"blockers": (error.code,)})
     return graph(ctx, prepared).sealed()

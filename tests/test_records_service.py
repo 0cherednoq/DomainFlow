@@ -251,3 +251,83 @@ async def test_incomplete_readback_keeps_outcome_unknown() -> None:
     with pytest.raises(DomainFlowError, match="unverified_change") as caught:
         await Records(dns).create(ZONE, A)
     assert caught.value.outcome == "unknown" and dns.writes == 1
+
+
+@pytest.mark.asyncio
+async def test_cleanup_rechecks_delegation_on_each_removal() -> None:
+    class ChangedParent(Checks):
+        async def delegation(self, domain: str) -> Delegation:
+            if len(self.provider.data.records) == 1:
+                return Delegation(nameservers=("ns.foreign.test",))
+            return await super().delegation(domain)
+
+    dns = Writer(A, B)
+    service = Records(dns, checks=ChangedParent(dns))
+    with pytest.raises(DomainFlowError, match="stale_plan") as err:
+        await service.cleanup(ZONE, (A.name,), owned=dns.data)
+    assert dns.writes == 1 and err.value.outcome == "partial"
+
+
+@pytest.mark.asyncio
+async def test_targeted_deletion_keeps_neighbor_owned_by_someone_else() -> None:
+    dns = Writer(A, B)
+    result = await Records(dns).delete(ZONE, A, owned=Reader(A).data)
+    assert dns.writes == 1 and result.records == (B,)
+
+
+@pytest.mark.asyncio
+async def test_discover_excludes_glue_in_child_zone() -> None:
+    sub = Record(name="shop.app.test", type="NS", content="ns.shop.app.test")
+    glue = A.model_copy(update={"name": sub.content})
+    assert await Records(Reader(A, sub, glue)).discover(ZONE) == (A,)
+
+
+@pytest.mark.asyncio
+async def test_stop_on_access_drift_during_write() -> None:
+    class Downgraded(Writer):
+        async def apply_change(self, snapshot: Snapshot, change: Change) -> None:
+            await super().apply_change(snapshot, change)
+            zone = ZONE.model_copy(update={"access": Access.UNKNOWN})
+            self.data = self.data.model_copy(update={"zone": zone})
+
+    dns = Downgraded()
+    with pytest.raises(DomainFlowError, match="stale_plan"):
+        await Records(dns).sync(ZONE, (A, B))
+    assert dns.writes == 1
+
+
+@pytest.mark.asyncio
+async def test_provider_read_errors_are_typed_and_redacted() -> None:
+    class Unavailable(Reader):
+        async def read_zone(self, zone: Zone) -> Snapshot:
+            assert zone == ZONE
+            raise OSError("secret")
+
+    with pytest.raises(DomainFlowError, match="network_error") as err:
+        await Records(Unavailable()).list(ZONE)
+    assert err.value.retryable and "secret" not in str(err.value)
+
+
+@pytest.mark.asyncio
+async def test_duplicate_id_in_readback_cannot_report_success() -> None:
+    class Colliding(Writer):
+        async def apply_change(self, snapshot: Snapshot, change: Change) -> None:
+            await super().apply_change(snapshot, change)
+            records = tuple(r.model_copy(update={"id": "same"}) for r in self.data.records)
+            self.data = self.data.model_copy(update={"records": records})
+
+    dns = Colliding(TXT.model_copy(update={"id": "same"}))
+    with pytest.raises(DomainFlowError, match="unverified_change"):
+        await Records(dns).create(ZONE, A)
+    assert dns.writes == 1
+
+
+@pytest.mark.asyncio
+async def test_snapshot_cannot_gain_an_identifier_after_approval() -> None:
+    dns = Writer(A, TXT)
+    service = Records(dns)
+    plan = service.diff(dns.data, (B,))
+    dns.data = Reader(A, TXT.model_copy(update={"id": "new"})).data
+    with pytest.raises(DomainFlowError, match="stale_plan"):
+        await service.apply(plan, confirmations=plan.confirmations)
+    assert dns.writes == 0

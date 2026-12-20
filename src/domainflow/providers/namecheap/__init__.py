@@ -74,7 +74,7 @@ def _xml(content: bytes) -> ET.Element:
     return root
 
 
-def _parse(response: Response, role: str, write: bool) -> ET.Element:
+def _parse(response: Response, role: str, write: bool, command: str) -> ET.Element:
     status = response.status_code
     if status == 429:
         wait = response.headers.get("retry-after", response.headers.get("Retry-After", ""))
@@ -110,8 +110,12 @@ def _parse(response: Response, role: str, write: bool) -> ET.Element:
             "1017411": "rate_limit",
         }.get(error.get("Number", ""), "provider_error")
         raise _error(code, role=role, uncertain=write and code == "provider_error")
-    result = root.find("commandresponse")
-    if root.get("Status") != "OK" or result is None:
+    (result,) = root.findall("commandresponse")
+    if (
+        root.get("Status") != "OK"
+        or result.get("Type", command).lower() != command.lower()
+        or root.findtext("requestedcommand", command).lower() != command.lower()
+    ):
         raise ValueError
     return result
 
@@ -120,9 +124,22 @@ def _flag(element: ET.Element, key: str) -> bool:
     return {"true": True, "false": False}[element.attrib[key].lower()]
 
 
+def _page_number(paging: ET.Element, key: str) -> int:
+    (element,) = paging.findall(key)
+    return int(element.text or "")
+
+
+def _children(parent: ET.Element, tag: str) -> None:
+    # A partial or unexpected payload must never count as an empty list.
+    if (parent.text or "").strip() or any(
+        item.tag != tag or len(item) or (item.tail or "").strip() for item in parent
+    ):
+        raise ValueError
+
+
 def _read_host(domain: str, host: ET.Element) -> Record:
     attr = host.attrib
-    if host.tag != "host":
+    if (host.text or "").strip():
         raise ValueError
     owner = attr["Name"]
     return Record(
@@ -130,7 +147,7 @@ def _read_host(domain: str, host: ET.Element) -> Record:
         type=attr["Type"],
         content=attr["Address"],
         ttl=int(attr["TTL"]),
-        priority=int(attr["MXPref"]) if attr["Type"] == "MX" else None,
+        priority=int(attr["MXPref"]) if attr["Type"].upper() == "MX" else None,
     )
 
 
@@ -213,17 +230,18 @@ class Namecheap:
         if response is None:
             raise _error("network_error", role=role, uncertain=write)
         try:
-            result = _parse(response, role, write)
+            result = _parse(response, role, write, fields["Command"])
             if domain is None:
                 return result
-            child = result.find("domain" + command.replace(".", "").lower() + "result")
-            if child is None or hostname(child.attrib["Domain"]) != domain:
+            (child,) = result.findall("domain" + command.replace(".", "").lower() + "result")
+            if hostname(child.attrib["Domain"]) != domain:
                 raise ValueError
             if write and not _flag(child, "Updated" if command == "dns.setCustom" else "IsSuccess"):
                 raise _error("provider_error", role=role, uncertain=True)
             return child
         except (ValueError, KeyError, expat.ExpatError):
-            raise _error("invalid_response", role=role, uncertain=write) from None
+            error = _error("invalid_response", role=role, uncertain=write)
+        raise error
 
     async def _domains(self) -> dict[str, ET.Element]:
         domains: dict[str, ET.Element] = {}
@@ -231,15 +249,16 @@ class Namecheap:
         for page in range(1, 10001):
             result = await self._call("getList", Page=str(page), PageSize="100", SortBy="NAME")
             try:
-                items = result.find("domaingetlistresult")
-                current = int(result.findtext("paging/currentpage") or "")
-                total = int(result.findtext("paging/totalitems") or "")
-                size = int(result.findtext("paging/pagesize") or "")
+                (items,) = result.findall("domaingetlistresult")
+                _children(items, "domain")
+                (paging,) = result.findall("paging")
+                current = _page_number(paging, "currentpage")
+                total = _page_number(paging, "totalitems")
+                size = _page_number(paging, "pagesize")
                 if expected is None:
                     expected = (total, size)
                 if (
-                    items is None
-                    or current != page
+                    current != page
                     or size < 1
                     or expected != (total, size)
                     or len(items) != min(size, total - len(domains))
@@ -247,23 +266,32 @@ class Namecheap:
                     raise ValueError
                 for item in items:
                     name = hostname(item.attrib["Name"])
-                    if item.tag != "domain" or name in domains:
+                    if name in domains:
                         raise ValueError
+                    if (
+                        item.get("User", self._params["UserName"]).lower()
+                        != self._params["UserName"].lower()
+                    ):
+                        raise _error("stale_plan", role="registrar")
                     domains[name] = item
                 if len(domains) == total:
                     return domains
             except (KeyError, ValueError):
-                raise _error("incomplete_page", role="registrar") from None
+                break
         raise _error("incomplete_page", role="registrar")
+
+    def _domain_access(self, item: ET.Element) -> Access:
+        try:
+            if any(_flag(item, key) for key in ("IsExpired", "IsLocked") if key in item.attrib):
+                return Access.DENIED
+            return self._access
+        except KeyError:
+            error = _error("invalid_response", role="registrar")
+        raise error
 
     async def list_domains(self) -> tuple[Registration, ...]:
         return tuple(
-            Registration(
-                domain=name,
-                access=Access.DENIED
-                if any(item.get(key, "").lower() == "true" for key in ("IsExpired", "IsLocked"))
-                else self._access,
-            )
+            Registration(domain=name, access=self._domain_access(item))
             for name, item in (await self._domains()).items()
         )
 
@@ -287,17 +315,20 @@ class Namecheap:
                 if _flag(item, "IsOurDNS")
             )
         except KeyError:
-            raise _error("invalid_response") from None
+            error = _error("invalid_response")
+        raise error
 
     async def _delegation(self, domain: str) -> tuple[bool, tuple[str, ...]]:
         result = await self._call("dns.getList", domain)
         try:
-            ns = normalized_ns(tuple(item.text or "" for item in result.findall("nameserver")))
-            if not ns:
+            _children(result, "nameserver")
+            ns = normalized_ns(tuple(item.text or "" for item in result))
+            if not self.capabilities.min_ns <= len(ns) <= self.capabilities.max_ns:
                 raise ValueError
             return _flag(result, "IsUsingOurDNS"), ns
         except (KeyError, ValueError):
-            raise _error("invalid_response", role="registrar") from None
+            error = _error("invalid_response", role="registrar")
+        raise error
 
     async def find_zone(self, name: str) -> Zone | None:
         name = hostname(name)
@@ -314,7 +345,10 @@ class Namecheap:
 
     async def set_nameservers(self, domain: str, nameservers: tuple[str, ...]) -> None:
         ns = normalized_ns(nameservers)
-        if not 2 <= len(ns) <= 13 or len(",".join(ns)) > 1200:
+        if (
+            not self.capabilities.min_ns <= len(ns) <= self.capabilities.max_ns
+            or len(",".join(ns)) > 1200
+        ):
             raise _error("invalid_nameservers", role="registrar")
         await self._call("dns.setCustom", hostname(domain), NameServers=",".join(ns))
 
@@ -325,20 +359,23 @@ class Namecheap:
         try:
             if not _flag(result, "IsUsingOurDNS"):
                 raise _error("inactive_zone")
+            _children(result, "host")
             records = tuple(_read_host(zone.name, host) for host in result)
             if "HostCount" in result.attrib and int(result.attrib["HostCount"]) != len(records):
                 raise ValueError
             mode = result.get("EmailType", "").upper()
             risks = set()
             if mode not in {"", "MX", "NONE"} or (
-                not mode and any(r.type == "MX" for r in records)
+                mode != "MX" and any(r.type == "MX" for r in records)
             ):
                 risks.add("namecheap_email")
             if any(r.type not in self.capabilities.record_types for r in records):
                 risks.add("unsupported_record")
-            if any(host.get("IsActive", "true").lower() != "true" for host in result):
+            if any(not _flag(host, "IsActive") for host in result if "IsActive" in host.attrib):
                 risks.add("inactive_record")
-            if any(host.get("IsDDNSEnabled", "").lower() == "true" for host in result):
+            if any(
+                _flag(host, "IsDDNSEnabled") for host in result if "IsDDNSEnabled" in host.attrib
+            ):
                 risks.add("dynamic_dns")
             return Snapshot(
                 zone=zone,
@@ -348,7 +385,8 @@ class Namecheap:
                 revision=_revision(result, records, mode),
             )
         except (KeyError, ValueError):
-            raise _error("invalid_response") from None
+            error = _error("invalid_response")
+        raise error
 
     def _encode(self, domain: str, records: list[Record]) -> dict[str, str]:
         fields: dict[str, str] = {}

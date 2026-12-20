@@ -28,6 +28,7 @@ from domainflow.ports import (
     ZoneDeleter,
     ZoneFinder,
 )
+from domainflow.services.records_plan import require_snapshot
 
 
 class SystemClock:
@@ -119,10 +120,9 @@ class Zones:
 
     async def snapshot(self, zone: Zone) -> Snapshot:
         snap = await call(self.ctx, require(self.dns).read_zone(zone))
+        require_snapshot(snap)
         if snap.zone != zone:
             raise DomainFlowError("stale_plan")
-        if not snap.complete:
-            raise DomainFlowError("incomplete_snapshot")
         return snap
 
     async def read(self, name: str) -> Snapshot:
@@ -205,7 +205,12 @@ class DelegationService(RegistrationService):
 
     async def verify(self, domain: str, nameservers: tuple[str, ...]) -> bool:
         parent = await self.inspect(domain)
-        return parent.source == "parent" and parent.nameservers == normalized_ns(nameservers)
+        return (
+            parent.source == "parent"
+            and parent.registered is not False
+            and bool(nameservers)
+            and parent.nameservers == normalized_ns(nameservers)
+        )
 
     async def wait(self, domain: str, nameservers: tuple[str, ...], *, limit: float = 600) -> None:
         await poll(self.ctx, lambda: self.verify(domain, nameservers), limit)
@@ -242,6 +247,13 @@ class DelegationService(RegistrationService):
             raise DomainFlowError("unverified", outcome="unknown")
 
 
+async def _probe(ctx: Context, task: Awaitable[bool]) -> bool:
+    result = await call(ctx, task)
+    if type(result) is not bool:
+        raise DomainFlowError("invalid_response", role="checks")
+    return result
+
+
 class VerificationService:
     def __init__(self, ctx: Context) -> None:
         self.ctx = ctx
@@ -249,7 +261,7 @@ class VerificationService:
     async def dns(
         self, name: str, expected: tuple[Record, ...], nameservers: tuple[str, ...]
     ) -> bool:
-        return await call(
+        return await _probe(
             self.ctx,
             require(self.ctx.checks, "checks_required").dns(
                 hostname(name), expected, normalized_ns(nameservers)
@@ -263,13 +275,13 @@ class VerificationService:
         return checks
 
     async def http(self, name: str) -> bool:
-        return await call(self.ctx, self.web().http(hostname(name)))
+        return await _probe(self.ctx, self.web().http(hostname(name)))
 
     async def https(self, name: str) -> bool:
-        return await call(self.ctx, self.web().https(hostname(name)))
+        return await _probe(self.ctx, self.web().https(hostname(name)))
 
     async def certificate(self, name: str) -> bool:
-        return await call(self.ctx, self.web().certificate(hostname(name)))
+        return await _probe(self.ctx, self.web().certificate(hostname(name)))
 
     async def readiness(
         self,

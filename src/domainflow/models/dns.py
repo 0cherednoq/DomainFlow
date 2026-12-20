@@ -5,7 +5,14 @@ from enum import StrEnum
 from ipaddress import IPv4Address, IPv6Address
 from typing import Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
 
 from .hosts import hostname
 
@@ -41,6 +48,11 @@ class Capabilities(Value):
     early_records: bool = True
     min_ns: int = 2
     max_ns: int = 13
+
+    @field_serializer("record_types", when_used="json")
+    def sorted_types(self, values: frozenset[str]) -> list[str]:
+        # Plan IDs must survive a new process with a different hash seed.
+        return sorted(values)
 
 
 class Delegation(Value):
@@ -152,6 +164,7 @@ class ChangeSet(Value):
     changes: tuple[Change, ...] = ()
     warnings: tuple[str, ...] = ()
     blockers: tuple[str, ...] = ()
+    preservation: tuple[Record, ...] | None = None
     confirmations: tuple[str, ...] = ()
 
 
@@ -189,6 +202,18 @@ class DomainFlowError(Exception):
         self.retry_after = retry_after
         self.outcome = outcome
         self.role = role
+
+    @classmethod
+    def from_failure(cls, error: Failure) -> Self:
+        return cls(
+            error.code,
+            provider=error.provider,
+            resource=error.resource,
+            retryable=error.retryable,
+            retry_after=error.retry_after,
+            outcome=error.outcome,
+            role=error.role,
+        )
 
     def failure(self, step: str) -> Failure:
         return Failure(

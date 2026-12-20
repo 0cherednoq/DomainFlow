@@ -57,7 +57,14 @@ def _identifier(value: object) -> str:
     return value
 
 
-def _decode(response: Response, write: bool) -> dict[str, Any]:
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    row = dict(pairs)
+    if len(row) != len(pairs):
+        raise ValueError
+    return row
+
+
+def _decode(response: Response, write: bool, expected_id: str | None) -> dict[str, Any]:
     status = response.status_code
     if status == 429:
         wait = response.headers.get("retry-after", response.headers.get("Retry-After", ""))
@@ -72,11 +79,13 @@ def _decode(response: Response, write: bool) -> dict[str, Any]:
                 status, "provider_error"
             )
         )
-    data = json.loads(response.content)
-    if not isinstance(data, dict) or data.get("success") is not True:
+    data = json.loads(response.content, object_pairs_hook=_unique_fields)
+    if not isinstance(data, dict) or data.get("success") is not True or data.get("errors"):
         raise _error("provider_error", uncertain=write)
     if write:
-        _identifier(data["result"]["id"])
+        identifier = _identifier(data["result"]["id"])
+        if expected_id is not None and identifier != expected_id:
+            raise _error("stale_plan", uncertain=True)
     return data
 
 
@@ -94,15 +103,24 @@ def _txt(content: str) -> str:
     return "".join(parts)
 
 
-def _record(row: dict[str, Any]) -> Record:
+def _record(row: dict[str, Any], zone: Zone) -> Record:
+    if (
+        row.get("zone_id", zone.id) != zone.id
+        or hostname(row.get("zone_name", zone.name)) != zone.name
+    ):
+        raise _error("stale_plan")
     kind = row["type"].upper()
     content = row["content"]
-    if type(row["ttl"]) is not int or (kind == "MX" and row.get("priority") is None):
+    if type(row["ttl"]) is not int or (kind == "MX" and type(row.get("priority")) is not int):
         raise ValueError
     # Missing proxy state must never turn a private origin into a DNS-only target.
     proxied = row["proxied"] if kind in {"A", "AAAA", "CNAME"} else row.get("proxied", False)
     settings = row.get("settings", {})
-    if not isinstance(proxied, bool) or not isinstance(settings, dict):
+    if (
+        not isinstance(proxied, bool)
+        or (proxied and kind not in {"A", "AAAA", "CNAME"})
+        or not isinstance(settings, dict)
+    ):
         raise ValueError
     if row.get("private_routing", False) is not False or any(
         value is not False for value in settings.values()
@@ -153,7 +171,13 @@ class Cloudflare:
         return self
 
     async def _request(
-        self, method: str, path: str, *, params: dict[str, str] | None = None, body: object = None
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, str] | None = None,
+        body: object = None,
+        expected_id: str | None = None,
     ) -> dict[str, Any]:
         write = method != "GET"
         try:
@@ -171,9 +195,10 @@ class Cloudflare:
         if response is None:
             raise _error("network_error", uncertain=write)
         try:
-            return _decode(response, write)
-        except (TypeError, KeyError, ValueError):
-            raise _error("invalid_response", uncertain=write) from None
+            return _decode(response, write, expected_id)
+        except (TypeError, KeyError, ValueError, RecursionError):
+            error = _error("invalid_response", uncertain=write)
+        raise error
 
     async def _pages(self, path: str, **query: str) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
@@ -190,7 +215,8 @@ class Cloudflare:
                 if expected is None:
                     expected = limits
                 if (
-                    limits != expected
+                    any(type(n) is not int for n in (*limits, info["page"], info["count"]))
+                    or limits != expected
                     or info["page"] != page
                     or size < 1
                     or pages not in ({0, 1} if total == 0 else {(total + size - 1) // size})
@@ -208,14 +234,20 @@ class Cloudflare:
                         raise ValueError
                     return rows
             except (TypeError, KeyError, ValueError):
-                raise _error("incomplete_page") from None
+                break
         raise _error("incomplete_page")
 
     def _zone(self, row: dict[str, Any], *, created: bool = False) -> Zone:
         try:
             if row["account"]["id"] != self.account_id:
                 raise _error("stale_plan", uncertain=created)
-            return Zone(
+            if (
+                row.get("type", "full") != "full"
+                or row.get("paused", False) is not False
+                or row["status"] not in {"active", "pending", "initializing"}
+            ):
+                raise _error("unsupported_zone", uncertain=created)
+            zone = Zone(
                 id=_identifier(row["id"]),
                 name=row["name"],
                 provider=self.provider,
@@ -224,8 +256,12 @@ class Cloudflare:
                 active=row["status"] == "active",
                 access=self._access,
             )
+            if not self.capabilities.min_ns <= len(zone.nameservers) <= self.capabilities.max_ns:
+                raise ValueError
+            return zone
         except (TypeError, KeyError, ValueError):
-            raise _error("invalid_response", uncertain=created) from None
+            error = _error("invalid_response", uncertain=created)
+        raise error
 
     async def list_zones(self) -> tuple[Zone, ...]:
         rows = await self._pages("", **{"account.id": self.account_id})
@@ -263,18 +299,19 @@ class Cloudflare:
         return "/" + _identifier(zone.id)
 
     async def request_activation(self, zone: Zone) -> None:
-        await self._request("PUT", self._path(zone) + "/activation_check")
+        await self._request("PUT", self._path(zone) + "/activation_check", expected_id=zone.id)
 
     async def delete_zone(self, zone: Zone) -> None:
-        await self._request("DELETE", self._path(zone))
+        await self._request("DELETE", self._path(zone), expected_id=zone.id)
 
     async def read_zone(self, zone: Zone) -> Snapshot:
         rows = await self._pages(self._path(zone, write=False) + "/dns_records")
         try:
-            records = tuple(_record(row) for row in rows)
+            records = tuple(_record(row, zone) for row in rows)
             return Snapshot(zone=zone, records=records, complete=True)
-        except (TypeError, KeyError, ValueError, AttributeError):
-            raise _error("invalid_response") from None
+        except (TypeError, KeyError, ValueError, AttributeError, RecursionError):
+            error = _error("invalid_response")
+        raise error
 
     def _body(self, record: Record, zone: Zone) -> dict[str, object]:
         if (
@@ -312,6 +349,11 @@ class Cloudflare:
             body = self._body(after, snapshot.zone)
             if before and before.comment and after.comment is None:
                 body["comment"] = ""
-            await self._request("PATCH" if before else "POST", path, body=body)
-        else:
-            await self._request("DELETE", path)
+            await self._request(
+                "PATCH" if before else "POST",
+                path,
+                body=body,
+                expected_id=before.id if before else None,
+            )
+        elif before:
+            await self._request("DELETE", path, expected_id=before.id)

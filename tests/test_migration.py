@@ -26,10 +26,17 @@ EXISTING = Record(name=f"_verify.{NEW}", type="TXT", content="target-zone-proof"
 PRESERVED = (MX, MAIL, TXT)
 
 
+class SeparateAuthorities(Probe):
+    async def delegation(self, domain: str) -> Delegation:
+        if domain == OLD:
+            return Delegation(nameservers=NS, ds=False, registered=True)
+        return await super().delegation(domain)
+
+
 def initial_zones() -> tuple[Memory, Memory, Probe]:
     target = Memory(NEW, EXISTING)
     source = Memory(NEW, *PRESERVED, ns=OTHER, account="authoritative")
-    checks = Probe()
+    checks = SeparateAuthorities()
     checks.parent = Delegation(nameservers=OTHER, ds=False, registered=True)
     return target, source, checks
 

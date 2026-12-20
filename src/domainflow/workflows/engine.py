@@ -4,11 +4,13 @@ import asyncio
 from collections.abc import AsyncGenerator
 from datetime import datetime, timedelta
 
-from domainflow.models import DomainFlowError
+from domainflow.models import DomainFlowError, Zone
 from domainflow.models.operation import Operation, Plan, Result, SiteResult, Status, Step, Timing
 from domainflow.models.requests import DisconnectRequest, Sites
+from domainflow.services.records_plan import SITES
 
 from .actions import Decision, DriftError, _live, check_site, reconcile
+from .planning import cleanup_names
 from .resources import Context, call, require
 
 _DONE = {"succeeded", "skipped", "failed"}
@@ -49,7 +51,13 @@ def _update(ctx: Context, op: Operation, *steps: Step, **values: object) -> Oper
 def cancel(ctx: Context, op: Operation) -> Operation:
     if op.completed_at:
         return op
-    return _update(ctx, op, status="cancelled", completed_at=ctx.clock.now())
+    now = ctx.clock.now()
+    halted = [
+        s.model_copy(update={"status": "cancelled", "completed_at": now, "next_run_at": None})
+        for s in op.steps
+        if s.status not in _DONE
+    ]
+    return _update(ctx, op, *halted, status="cancelled", completed_at=now)
 
 
 def _begin(step: Step, now: datetime, timing: Timing) -> Step:
@@ -88,24 +96,39 @@ def _stop(ctx: Context, op: Operation, step: Step, reason: str) -> Operation:
     return _update(ctx, op, step, status="partial" if partial else "action_required", reason=reason)
 
 
-def _wait(ctx: Context, op: Operation, step: Step, reason: str) -> Operation:
-    now = ctx.clock.now()
-    error = step.error
+def _scheduled(op: Operation, step: Step, now: datetime) -> Step:
     delay = min(60.0, op.timing.interval * 2 ** min(step.attempts - 1, 6))
-    end = min(require(step.deadline), op.deadline)
-    if error:
+    retry_deadline = None
+    not_before = None
+    if step.error:
         retry_deadline = step.retry_deadline or now + timedelta(seconds=op.timing.retry)
-        not_before = now + timedelta(seconds=error.retry_after or 0)
-        step = step.model_copy(update={"retry_deadline": retry_deadline, "not_before": not_before})
-        end = min(end, retry_deadline)
-    delay = max(delay, (error.retry_after or 0) if error else 0)
-    if now >= end:
-        return _stop(ctx, op, step, "timeout")
-    due = min(end, now + timedelta(seconds=delay))
-    step = step.model_copy(
-        update={"status": "retrying" if error else "waiting", "next_run_at": due, "reason": reason}
+        not_before = now + timedelta(seconds=step.error.retry_after or 0)
+    return step.model_copy(
+        update={
+            "status": "retrying" if step.error else "waiting",
+            "retry_deadline": retry_deadline,
+            "not_before": not_before,
+            "next_run_at": max(now + timedelta(seconds=delay), not_before or now),
+        }
     )
-    return _update(ctx, op, step, status="waiting", next_run_at=due, reason=reason)
+
+
+def _wait_group(ctx: Context, op: Operation, steps: list[Step]) -> Operation:
+    """Share the next wake-up without losing any site's deadline or Retry-After."""
+    now = ctx.clock.now()
+    waiting = [_scheduled(op, s, now) for s in steps]
+    latest = max(waiting, key=lambda s: require(s.next_run_at))
+    end = min(op.deadline, *(d for s in waiting for d in (s.deadline, s.retry_deadline) if d))
+    due = min(end, require(latest.next_run_at))
+    updates = [s.model_copy(update={"next_run_at": due}) for s in waiting]
+    op = _update(ctx, op, *updates, status="waiting", next_run_at=due, reason=latest.reason)
+    if now >= end:
+        return _stop(ctx, op, updates[0], "timeout")
+    return op
+
+
+def _wait(ctx: Context, op: Operation, step: Step, reason: str) -> Operation:
+    return _wait_group(ctx, op, [step.model_copy(update={"reason": reason})])
 
 
 def _error(ctx: Context, op: Operation, step: Step, error: DomainFlowError) -> Operation:
@@ -122,7 +145,11 @@ async def _write(
     ctx: Context, op: Operation, step: Step, action: Decision, began: float
 ) -> Operation:
     try:
-        await call(ctx, require(action.write)())
+        receipt = await call(ctx, require(action.write)())
+        if step.group == "dns.ensure_zone":
+            if not isinstance(receipt, Zone):
+                raise DomainFlowError("invalid_response", outcome="unknown")
+            step = step.model_copy(update={"created_zone": receipt})
     except DomainFlowError as error:
         step = _elapsed(ctx, step, began, outcome=error.outcome, error=error.failure(step.id))
         if error.outcome == "not_applied":
@@ -150,7 +177,13 @@ async def _tick(ctx: Context, op: Operation, step: Step, authorized: bool) -> Op
             return _stop(ctx, op, current, "timeout")
         return await _write(ctx, op, current, action, ctx.clock.monotonic())
     op = op.model_copy(update=action.updates)
-    completed = current.model_copy(update={"status": "succeeded", "completed_at": ctx.clock.now()})
+    completed = current.model_copy(
+        update={
+            "status": "skipped" if action.skip else "succeeded",
+            "reason": action.skip,
+            "completed_at": ctx.clock.now(),
+        }
+    )
     return _update(ctx, op, completed, intent=None, outcome=None)
 
 
@@ -161,6 +194,11 @@ async def _sites(ctx: Context, op: Operation) -> Operation:
         for s in op.steps
         if s.group == "site.verify" and s.status not in _DONE
     ]
+    if any(
+        s.group == "site.verify" and s.status not in _DONE and s.status != "running"
+        for s in op.steps
+    ):
+        return _update(ctx, op, *pending)
     req = op.plan.request
     if not isinstance(req, Sites):
         raise DomainFlowError("invalid_request")
@@ -212,8 +250,7 @@ async def _sites(ctx: Context, op: Operation) -> Operation:
         if s.error and not s.error.retryable:
             return _stop(ctx, op, s, s.error.code)
     if waiting:
-        current = max(waiting, key=lambda s: (s.error.retry_after or 0) if s.error else 0)
-        return _wait(ctx, op, current, require(current.reason))
+        return _wait_group(ctx, op, waiting)
     return op
 
 
@@ -237,7 +274,9 @@ def _paused(op: Operation, now: datetime, force: bool) -> bool:
         return True
     if not op.next_run_at or op.next_run_at <= now:
         return False
-    return not force or any(s.error and s.error.retry_after for s in op.steps)
+    return not force or any(
+        s.not_before and now < s.not_before for s in op.steps if s.status not in _DONE
+    )
 
 
 def _expired(op: Operation, step: Step, now: datetime) -> bool:
@@ -328,8 +367,9 @@ def result(op: Operation) -> Result:
             not isinstance(op.plan.request, DisconnectRequest)
         ):
             primary = "succeeded" if all(s.ready for s in sites) else "partial"
-    remaining = tuple(
-        s.change.before for s in clean if s.status != "succeeded" and s.change and s.change.before
+    names = set(cleanup_names(op.plan.request)) if clean else set()
+    remaining = (
+        tuple(r for r in op.old.records if r.name in names and r.type in SITES) if op.old else ()
     )
     return Result(
         operation=op,

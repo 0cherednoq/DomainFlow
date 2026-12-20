@@ -18,6 +18,8 @@ class Target(Value):
         if self.type == "CNAME":
             content = hostname(self.content)
         else:
+            if "%" in self.content:
+                raise ValueError("Scoped addresses are not DNS targets")
             ip = ip_address(self.content)
             kind = "A" if ip.version == 4 else "AAAA"
             if self.type and self.type != kind:
@@ -71,7 +73,8 @@ class Sites(Policy):
                 if r.type == "CNAME":
                     hostname(r.content)
         elif self.target is not None and not isinstance(self.target, Target):
-            Target(content=str(self.target))
+            value = Target(content=str(self.target))
+            object.__setattr__(self, "target", value.content)
         return self
 
 

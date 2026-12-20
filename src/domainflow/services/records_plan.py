@@ -34,6 +34,23 @@ def _payload(record: Record) -> Record:
     return record.model_copy(update={"id": None})
 
 
+def _key(row: Record) -> tuple[str, str, str, int | None]:
+    return row.name, row.type, row.content, row.priority
+
+
+def require_snapshot(snapshot: Snapshot) -> None:
+    """A repeated page or ambiguous record identifier is not safe for mutations."""
+    if not isinstance(snapshot, Snapshot) or snapshot.complete is not True:
+        raise DomainFlowError("incomplete_snapshot", role="dns")
+    ids = [r.id for r in snapshot.records if r.id is not None]
+    if (
+        len(set(ids)) != len(ids)
+        or any(not value.strip() for value in ids)
+        or len(set(map(_key, snapshot.records))) != len(snapshot.records)
+    ):
+        raise DomainFlowError("ambiguous_record", resource=snapshot.zone.name)
+
+
 def matches(actual: Snapshot, expected: Snapshot) -> bool:
     """Allow server-assigned IDs on new rows. Require every previously known ID."""
     identified = Counter(r for r in expected.records if r.id is not None)
@@ -63,7 +80,7 @@ def apply_local(snapshot: Snapshot, change: Change) -> Snapshot:
     return snapshot.model_copy(update={"records": tuple(records)})
 
 
-def _boundary(snapshot: Snapshot, name: str) -> str | None:
+def boundary(snapshot: Snapshot, name: str) -> str | None:
     if not within(name, snapshot.zone.name):
         return "outside_zone"
     if any(
@@ -75,15 +92,16 @@ def _boundary(snapshot: Snapshot, name: str) -> str | None:
 
 
 def _require_source(snapshot: Snapshot) -> None:
-    if not snapshot.complete:
-        raise DomainFlowError("incomplete_snapshot", resource=snapshot.zone.name)
+    require_snapshot(snapshot)
     if snapshot.risks:
         raise DomainFlowError(snapshot.risks[0], resource=snapshot.zone.name)
     if not snapshot.zone.active:
         raise DomainFlowError("inactive_zone", resource=snapshot.zone.name)
 
 
-def copy_sites(snapshot: Snapshot, mappings: tuple[HostMapping, ...]) -> tuple[Record, ...]:
+def copy_sites(
+    snapshot: Snapshot, mappings: tuple[HostMapping, ...], *, provided: set[str] | None = None
+) -> tuple[Record, ...]:
     """Copy only selected routing data. A CNAME target must match a complete pair."""
     _require_source(snapshot)
     targets = defaultdict[str, set[str]](set)
@@ -91,7 +109,9 @@ def copy_sites(snapshot: Snapshot, mappings: tuple[HostMapping, ...]) -> tuple[R
         targets[pair.old].add(pair.new)
     copied = []
     for pair in mappings:
-        if reason := _boundary(snapshot, pair.old):
+        if provided and pair.new in provided:
+            continue
+        if reason := boundary(snapshot, pair.old):
             raise DomainFlowError(reason, resource=pair.old)
         source = [r for r in snapshot.records if r.name == pair.old and r.type in SITES]
         if pair.required and not source:
@@ -126,21 +146,23 @@ def _wildcard(snapshot: Snapshot, name: str) -> bool:
 
 
 def _rr_changes(current: list[Record], wanted: list[Record]) -> list[Change]:
-    """Match equal values before pairing replacements, preserving neighboring IDs."""
-    remaining = sorted(current, key=Record.model_dump_json)
-    missing = []
+    """Bind settings changes to their own record before replacing other values."""
+    remaining = {_key(row): row for row in current}
+    missing: list[Record] = []
+    changes: list[Change] = []
     for row in sorted(wanted, key=Record.model_dump_json):
-        equal = next((r for r in remaining if _payload(r) == row), None)
-        if equal:
-            remaining.remove(equal)
-        else:
+        matched = remaining.pop(_key(row), None)
+        if matched is None:
             missing.append(row)
-    changes = []
+        elif _payload(matched) != row:
+            after = row.model_copy(update={"id": matched.id})
+            changes.append(Change(before=matched, after=after))
+    unmatched = iter(sorted(remaining.values(), key=Record.model_dump_json))
     for row in missing:
-        before = remaining.pop(0) if remaining else None
+        before = next(unmatched, None)
         after = row.model_copy(update={"id": before.id}) if before else row
         changes.append(Change(before=before, after=after))
-    changes.extend(Change(before=r) for r in remaining)
+    changes.extend(Change(before=r) for r in unmatched)
     return changes
 
 
@@ -168,10 +190,13 @@ class _Plan:
     blockers: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     confirmations: list[str] = field(default_factory=list)
+    imported: set[Record] = field(default_factory=set)
 
     def __post_init__(self) -> None:
-        if not self.snapshot.complete:
-            self.blockers.append("incomplete_snapshot")
+        try:
+            require_snapshot(self.snapshot)
+        except DomainFlowError as exc:
+            self.blockers.append(exc.code)
         self.blockers.extend(self.snapshot.risks)
 
     def result(self) -> ChangeSet:
@@ -190,11 +215,30 @@ class _Plan:
     def owns(self, record: Record) -> bool:
         return (
             self.owned is not None
+            and self.owned.complete
+            and not self.owned.risks
             and same_zone(self.owned.zone, self.snapshot.zone)
+            and self.owned.zone.nameservers == self.snapshot.zone.nameservers
             and self.owned.revision == self.snapshot.revision
             and self.owned.zone.revision == self.snapshot.zone.revision
             and record in self.owned.records
         )
+
+    def check_import(self, desired: tuple[Record, ...]) -> None:
+        """Do not let a receiving zone silently supply a missing internal route."""
+        self.imported = set(map(_payload, desired))
+        routes = {r.name for r in desired if r.type in SITES}
+        targets = {r.content for r in desired if r.type in {"MX", "CNAME"}}
+        for name in sorted(targets - routes):
+            if not within(name, self.snapshot.zone.name):
+                continue
+            if boundary(self.snapshot, name) or any(
+                r.type in SITES
+                and (r.name == name or (r.name.startswith("*.") and name.endswith(r.name[1:])))
+                and _payload(r) not in self.imported
+                for r in self.snapshot.records
+            ):
+                self.blockers.append(f"shared_record:{name}")
 
     def confirm(self, action: str, name: str, changes: list[Change]) -> None:
         # Include the account, revisions and all dependencies in the approval.
@@ -235,6 +279,8 @@ class _Plan:
         for kind in sorted(kinds):
             previous = [r for r in current if r.type == kind]
             requested = [r for r in wanted if r.type == kind]
+            if len(set(map(_key, requested))) != len(requested):
+                self.blockers.append(f"ambiguous_record:{name}:{kind}")
             if len({r.ttl for r in requested}) > 1:
                 self.blockers.append(f"mixed_ttl:{name}:{kind}")
             delta = _rr_changes(previous, requested)
@@ -246,7 +292,7 @@ class _Plan:
         return changes
 
     def reconcile(self, name: str, rows: list[Record], caps: Capabilities) -> None:
-        if reason := _boundary(self.snapshot, name):
+        if reason := boundary(self.snapshot, name):
             self.blockers.append(f"{reason}:{name}")
             return
         start = len(self.warnings)
@@ -265,14 +311,14 @@ class _Plan:
         changes = self.rrsets(name, kinds, current, wanted)
         if changes and _wildcard(self.snapshot, name):
             self.warnings.append(f"wildcard:{name}")
-        affected = [r for r in current if r.type in kinds]
-        if (
-            changes
-            and any(r.type in SITES for r in affected)
-            and any(references(r, name) for r in self.snapshot.records)
+        changed = {r.type for c in changes for r in (c.before, c.after) if r is not None}
+        if changed & SITES and any(
+            references(r, name) and _payload(r) not in self.imported for r in self.snapshot.records
         ):
             self.blockers.append(f"shared_record:{name}")
-        foreign = changes and any(not self.owns(r) for r in affected)
+        if changed & SITES:
+            changed |= SITES
+        foreign = any(not self.owns(r) for r in current if r.type in changed)
         if (foreign and not self.preserve) or len(self.warnings) > start:
             self.confirm("replace", name, changes)
         self.changes.extend(changes)
@@ -292,6 +338,8 @@ def diff(
     complete and free of service risks before passing its records here.
     """
     plan = _Plan(snapshot, owned, preserve)
+    if preserve:
+        plan.check_import(desired)
     groups = defaultdict[str, list[Record]](list)
     aliases = {r.name: r.content for r in snapshot.records if r.type == "CNAME"}
     for record in desired:
@@ -304,7 +352,8 @@ def diff(
         if _cycle(name, aliases):
             plan.blockers.append(f"cname_cycle:{name}")
         plan.reconcile(name, rows, capabilities)
-    return plan.result()
+    result = plan.result()
+    return result.model_copy(update={"preservation": desired}) if preserve else result
 
 
 def _removable(records: Iterable[Record], candidates: set[Record]) -> list[Record]:
@@ -332,7 +381,7 @@ def cleanup_diff(
     plan = _Plan(snapshot, owned)
     candidates = set[Record]()
     for name in dict.fromkeys(names):
-        if reason := _boundary(snapshot, name):
+        if reason := boundary(snapshot, name):
             plan.blockers.append(f"{reason}:{name}")
         elif name.startswith("*."):
             plan.blockers.append(f"wildcard_owner:{name}")

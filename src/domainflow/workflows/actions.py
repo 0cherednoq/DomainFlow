@@ -10,7 +10,7 @@ from domainflow.ports import Activator, Delegator, RecordWriter, ZoneCreator
 from domainflow.services.records import apply_local, cleanup_diff, matches
 from domainflow.services.records_plan import references, same_zone
 
-from .planning import plan
+from .planning import copies_sites, extend_cleanup, plan, predicted
 from .resources import Context, DelegationService, VerificationService, Zones, allowed, require
 
 
@@ -20,6 +20,7 @@ class Decision:
     updates: dict[str, object] = field(default_factory=dict)
     wait: str | None = None
     ns: tuple[str, ...] = ()
+    skip: str | None = None
 
 
 def _confirmed(p: Plan, tokens: tuple[str, ...]) -> None:
@@ -34,11 +35,16 @@ class DriftError(DomainFlowError):
 
 
 def _same(actual: Snapshot, expected: Snapshot) -> None:
-    if not matches(actual, expected) or (
-        actual.revision,
-        actual.zone.revision,
-        actual.zone.access,
-    ) != (expected.revision, expected.zone.revision, expected.zone.access):
+    if (
+        (expected.zone.active and not actual.zone.active)
+        or not matches(actual, expected)
+        or (
+            actual.revision,
+            actual.zone.revision,
+            actual.zone.access,
+        )
+        != (expected.revision, expected.zone.revision, expected.zone.access)
+    ):
         raise DriftError(actual)
 
 
@@ -54,14 +60,23 @@ async def _live(ctx: Context, op: Operation, *, active: bool = True) -> Snapshot
     return live
 
 
-async def _create(ctx: Context, op: Operation) -> Decision:
+async def _create(ctx: Context, op: Operation, step: Step) -> Decision:
     p = op.plan
     dns = require(ctx.dns)
+    await _check_origin(ctx, op)
     zone = await Zones(ctx, dns).find(p.domain)
     if zone:
         fresh = await plan(ctx, p.request)
+        if fresh.inspection_error:
+            raise DomainFlowError.from_failure(fresh.inspection_error)
         if fresh.zone is None:
             raise DomainFlowError(fresh.blockers[0] if fresh.blockers else "stale_plan")
+        if not same_zone(zone, fresh.zone) or (
+            step.created_zone and not same_zone(step.created_zone, zone)
+        ):
+            raise DomainFlowError("stale_plan")
+        if p.old and fresh.old and isinstance(p.request, Sites) and copies_sites(p.request):
+            _same(fresh.old, p.old)
         # Retain the history of the original creation across the new planning boundary.
         inspect = fresh.steps[0]
         refreshed = inspect.model_copy(
@@ -96,17 +111,31 @@ async def _create(ctx: Context, op: Operation) -> Decision:
     return Decision(write=lambda: dns.create_zone(p.domain))
 
 
+def _check_transfer(p: Plan, live: Snapshot) -> None:
+    # Check independently of the mutable execution cursor. An early publication
+    # may intentionally supersede a route imported from the current authority.
+    phases = [s.group for s in p.steps]
+    early = "dns.publish" in phases and phases.index("dns.publish") < phases.index(
+        "registrar.delegate"
+    )
+    changes = p.publish if early else p.preserve
+    expected = predicted(changes) if changes else require(p.target)
+    if not matches(live, expected):
+        raise DriftError(live)
+
+
 async def _delegate(ctx: Context, op: Operation) -> Decision:
     p = op.plan
     live = await _live(ctx, op, active=False)
+    _check_transfer(p, live)
     ns = live.zone.nameservers
     service = DelegationService(ctx)
     parent = await service.inspect(p.domain)
-    if parent.source != "parent":
+    if parent.source != "parent" or parent.registered is False:
         raise DomainFlowError("delegation_unknown")
     if parent.nameservers == ns:
         return Decision(ns=ns)
-    if parent.nameservers != require(p.parent).nameservers or parent.registered is False:
+    if parent.nameservers != require(p.parent).nameservers:
         raise DomainFlowError("stale_plan")
     decision = await _registrar(ctx, p, ns, service) if p.registration else None
     if decision and not decision.write:
@@ -139,21 +168,34 @@ async def _registrar(
     return Decision(write=lambda: reg.set_nameservers(p.domain, ns), ns=current)
 
 
-def _cleanup(op: Operation, step: Step) -> ChangeSet:
+def _cleanup(op: Operation) -> ChangeSet:
     p = op.plan
     changes = require(p.cleanup, p.cleanup_error or "cleanup_unavailable")
     if changes.blockers:
         raise DomainFlowError(changes.blockers[0])
     if any(s.required and s.group == "site.verify" and s.status != "succeeded" for s in op.steps):
         raise DomainFlowError("not_ready")
-    if isinstance(p.request, ReplaceRequest):
-        names = {s.name for s in op.steps if s.group == "site.verify" and s.status != "succeeded"}
-        if any(pair.old == step.name and pair.new in names for pair in p.request.pairs):
-            raise DomainFlowError("optional_not_ready")
     return changes
 
 
+def _retain_optional(op: Operation, step: Step) -> bool:
+    req = op.plan.request
+    if not isinstance(req, ReplaceRequest) or step.group not in {"old.verify", "old.cleanup"}:
+        return False
+    failed = {
+        s.name
+        for s in op.steps
+        if s.group == "site.verify" and not s.required and s.status == "failed"
+    }
+    return any(pair.old == step.name and pair.new in failed for pair in req.pairs)
+
+
 def _readback(op: Operation, actual: Snapshot, cleanup: bool) -> Decision:
+    previous = require(op.old if cleanup else op.current)
+    if actual.zone.access != previous.zone.access or (
+        previous.zone.active and not actual.zone.active
+    ):
+        raise DriftError(actual)
     # Both roles can refer to the same zone. Only advance the other baseline
     # after the whole predicted snapshot, including unrelated rows, matched.
     if op.current and op.old and same_zone(op.current.zone, op.old.zone):
@@ -166,7 +208,7 @@ async def _record(ctx: Context, op: Operation, step: Step) -> Decision:
     p = op.plan
     cleanup = step.group == "old.cleanup"
     changes = (
-        _cleanup(op, step)
+        _cleanup(op)
         if cleanup
         else require(p.preserve if step.group == "dns.preserve" else p.publish)
     )
@@ -182,6 +224,8 @@ async def _record(ctx: Context, op: Operation, step: Step) -> Decision:
         change.before and change.before.type not in {"A", "AAAA", "CNAME"}
     ):
         raise DomainFlowError("invalid_change")
+    if len(changes.changes) > 1 and matches(actual, predicted(changes)):
+        return _readback(op, actual, cleanup)
     if change.before and not change.before.id and change.before not in current.records:
         candidates = [
             r for r in current.records if r.model_copy(update={"id": None}) == change.before
@@ -234,12 +278,17 @@ async def _safe_publish(ctx: Context, op: Operation, step: Step, actual: Snapsho
         raise DomainFlowError("stale_plan")
     if p.source and step.group == "dns.preserve":
         _same(await Zones(ctx, ctx.source).read(p.domain), p.source)
-    if (
-        p.old
-        and isinstance(p.request, ReplaceRequest)
-        and (p.request.target is None or isinstance(p.request.target, tuple))
-    ):
-        _same(await Zones(ctx, ctx.old).read(p.old.zone.name), require(op.old))
+    await _check_origin(ctx, op)
+
+
+async def _check_origin(ctx: Context, op: Operation) -> None:
+    if op.old and isinstance(op.plan.request, Sites) and copies_sites(op.plan.request):
+        origin = await Zones(ctx, ctx.old).read(op.old.zone.name)
+        _same(origin, op.old)
+        if not origin.zone.active or not await DelegationService(ctx).verify(
+            origin.zone.name, origin.zone.nameservers
+        ):
+            raise DriftError(origin)
 
 
 async def _activation(ctx: Context, op: Operation, step: Step) -> Decision:
@@ -277,27 +326,88 @@ async def check_site(ctx: Context, op: Operation, step: Step, passed: list[str])
         passed.append("https")
 
 
+async def _retry_plan(ctx: Context, op: Operation, step: Step) -> Decision:
+    if step.attempts == 1:
+        raise DomainFlowError.from_failure(require(op.plan.inspection_error))
+    fresh = await plan(ctx, op.plan.request)
+    if fresh.inspection_error:
+        raise DomainFlowError.from_failure(fresh.inspection_error)
+    first = fresh.steps[0].model_copy(update={"dependencies": (step.id,)})
+    tail = (first, *fresh.steps[1:])
+    extended = fresh.model_copy(update={"steps": (*op.plan.steps, *tail)}).sealed()
+    return Decision(
+        updates={
+            "plan": extended,
+            "steps": (*op.steps, *tail),
+            "current": fresh.target,
+            "old": fresh.old,
+        }
+    )
+
+
 async def reconcile(ctx: Context, op: Operation, step: Step) -> Decision:
     p = op.plan
-    if p.blockers:
+    if p.blockers and step.group != "domain.retry":
         raise DomainFlowError(p.blockers[0])
     dns = require(ctx.dns)
-    if (p.provider, p.account_id) != (dns.provider, dns.account_id):
+    if (p.provider, p.account_id, p.capabilities) != (
+        dns.provider,
+        dns.account_id,
+        dns.capabilities,
+    ):
         raise DomainFlowError("stale_plan")
+    if step.group == "domain.retry":
+        return await _retry_plan(ctx, op, step)
     if step.group == "domain.inspect":
         if p.publish and not p.publish.changes:
             _confirmed(p, p.publish.confirmations)
         if p.target and not any(s.change for s in p.steps):
             await _live(ctx, op, active=len(p.steps) == 1)
         return Decision()
+    if _retain_optional(op, step):
+        return Decision(skip="optional_not_ready")
+    if step.group == "old.inspect":
+        if p.cleanup_not_before and ctx.clock.now() < p.cleanup_not_before:
+            delay = (p.cleanup_not_before - ctx.clock.now()).total_seconds()
+            raise DomainFlowError(
+                p.cleanup_error or "rate_limit",
+                role="old_dns",
+                resource=step.name,
+                retryable=True,
+                retry_after=delay,
+            )
+        live = await _live(ctx, op)
+        old = await Zones(ctx, ctx.old).read(step.name)
+        extended = extend_cleanup(ctx, p, old, live)
+        return Decision(
+            updates={
+                "plan": extended,
+                "old": old,
+                "steps": (*op.steps, *extended.steps[len(op.steps) :]),
+            }
+        )
     return await _dispatch(ctx, op, step)
+
+
+async def _verify_old(ctx: Context, op: Operation, step: Step) -> Decision:
+    old = require(op.old)
+    dns = ctx.dns if isinstance(op.plan.request, DisconnectRequest) else ctx.old
+    fresh = await Zones(ctx, dns).read(old.zone.name)
+    _same(fresh, old)
+    if not fresh.zone.active or not await DelegationService(ctx).verify(
+        old.zone.name, old.zone.nameservers
+    ):
+        raise DomainFlowError("stale_plan")
+    if not await VerificationService(ctx).dns(step.name, (), old.zone.nameservers):
+        return Decision(wait="cleanup_pending")
+    return Decision()
 
 
 async def _dispatch(ctx: Context, op: Operation, step: Step) -> Decision:
     p = op.plan
     match step.group:
         case "dns.ensure_zone":
-            return await _create(ctx, op)
+            return await _create(ctx, op, step)
         case "registrar.delegate":
             return await _delegate(ctx, op)
         case "delegation.wait":
@@ -308,10 +418,7 @@ async def _dispatch(ctx: Context, op: Operation, step: Step) -> Decision:
         case "dns.activate" | "dns.wait_active":
             return await _activation(ctx, op, step)
         case "old.verify":
-            if not await VerificationService(ctx).dns(
-                step.name, (), require(op.old).zone.nameservers
-            ):
-                return Decision(wait="cleanup_pending")
+            return await _verify_old(ctx, op, step)
         case "dns.preserve" | "dns.publish" | "old.cleanup":
             return await _record(ctx, op, step)
     return Decision()
