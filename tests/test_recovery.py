@@ -328,3 +328,50 @@ async def test_post_creation_imported_fallback_still_requires_approval() -> None
     saved = Operation.model_validate_json(res.operation.model_dump_json())
     assert (await flow.run(saved.confirm(*saved.plan.confirmations))).status == "succeeded"
     assert dns.log == ["create"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("alias", [False, True])
+async def test_same_zone_copy_and_cleanup_rebase_only_own_writes(alias: bool) -> None:
+    original = A.model_copy(update={"name": "v1.old.test"})
+    sibling = A.model_copy(update={"name": "www.v1.old.test"})
+    if alias:
+        sibling = Record(name="www.v1.old.test", type="CNAME", content=original.name)
+    dns = Memory(OLD, original, sibling)
+    flow = DomainFlow(dns=dns, checks=Probe(), clock=Time())
+    plan = await flow.plan(
+        ReplaceRequest(
+            old="v1.old.test", new="v2.old.test", hosts=("@", "www"), keep_old_records=False
+        )
+    )
+    result = await flow.apply(plan.confirm(*plan.confirmations))
+    assert result.status == "succeeded" and result.cleanup == "succeeded"
+    assert dns.log == ["write", "write", "delete", "delete"]
+    assert {r.name for r in dns.snapshot.records} == {"v2.old.test", "www.v2.old.test"}
+
+
+@pytest.mark.asyncio
+async def test_stale_plan_includes_current_records() -> None:
+    dns = Memory()
+    flow = DomainFlow(dns=dns, checks=Probe())
+    plan = await flow.plan(ConnectRequest(new=NEW, target=IP))
+    dns.snapshot = dns.snapshot.model_copy(
+        update={"records": (Record(name=NEW, type="A", content="192.0.2.54"),)}
+    )
+    result = await flow.apply(plan)
+    assert result.reason == "stale_plan"
+    assert result.operation.observed == dns.snapshot and not dns.log
+
+
+@pytest.mark.asyncio
+async def test_explicit_record_overrides_in_group_keep_alias_mapping() -> None:
+    alias = Record(name="www.old.test", type="CNAME", content=OLD)
+    dns = Memory()
+    flow = DomainFlow(dns=dns, old_dns=Memory(OLD, A, alias), checks=Probe())
+    explicit = Record(name=NEW, type="AAAA", content="2001:db8::11")
+    res = await flow.replace(old=OLD, new=NEW, hosts=("@", "www"), target=(explicit,))
+    assert res.status == "succeeded"
+    assert set(dns.snapshot.records) == {
+        explicit,
+        Record(name="www.new.test", type="CNAME", content=NEW),
+    }

@@ -8,7 +8,7 @@ from domainflow.models.operation import Operation, Plan, Step
 from domainflow.models.requests import DisconnectRequest, ReplaceRequest, Sites
 from domainflow.ports import Activator, Delegator, RecordWriter, ZoneCreator
 from domainflow.services.records import apply_local, cleanup_diff, matches
-from domainflow.services.records_plan import references
+from domainflow.services.records_plan import references, same_zone
 
 from .planning import plan
 from .resources import Context, DelegationService, VerificationService, Zones, allowed, require
@@ -27,13 +27,19 @@ def _confirmed(p: Plan, tokens: tuple[str, ...]) -> None:
         raise DomainFlowError("confirmation_required")
 
 
+class DriftError(DomainFlowError):
+    def __init__(self, actual: Snapshot) -> None:
+        super().__init__("stale_plan", resource=actual.zone.name, provider=actual.zone.provider)
+        self.observed = actual
+
+
 def _same(actual: Snapshot, expected: Snapshot) -> None:
     if not matches(actual, expected) or (
         actual.revision,
         actual.zone.revision,
         actual.zone.access,
     ) != (expected.revision, expected.zone.revision, expected.zone.access):
-        raise DomainFlowError("stale_plan")
+        raise DriftError(actual)
 
 
 async def _live(ctx: Context, op: Operation, *, active: bool = True) -> Snapshot:
@@ -147,6 +153,15 @@ def _cleanup(op: Operation, step: Step) -> ChangeSet:
     return changes
 
 
+def _readback(op: Operation, actual: Snapshot, cleanup: bool) -> Decision:
+    # Both roles can refer to the same zone. Only advance the other baseline
+    # after the whole predicted snapshot, including unrelated rows, matched.
+    if op.current and op.old and same_zone(op.current.zone, op.old.zone):
+        _same(op.old, op.current)
+        return Decision(updates={"old": actual, "current": actual})
+    return Decision(updates={"old" if cleanup else "current": actual})
+
+
 async def _record(ctx: Context, op: Operation, step: Step) -> Decision:
     p = op.plan
     cleanup = step.group == "old.cleanup"
@@ -176,7 +191,7 @@ async def _record(ctx: Context, op: Operation, step: Step) -> Decision:
         after = change.after.model_copy(update={"id": candidates[0].id}) if change.after else None
         change = change.model_copy(update={"before": candidates[0], "after": after})
     if matches(actual, apply_local(current, change)):
-        return Decision(updates={"old" if cleanup else "current": actual})
+        return _readback(op, actual, cleanup)
     _same(actual, current)
     _confirmed(p, changes.confirmations)
     allowed(actual.zone.access)
@@ -224,7 +239,7 @@ async def _safe_publish(ctx: Context, op: Operation, step: Step, actual: Snapsho
         and isinstance(p.request, ReplaceRequest)
         and (p.request.target is None or isinstance(p.request.target, tuple))
     ):
-        _same(await Zones(ctx, ctx.old).read(p.old.zone.name), p.old)
+        _same(await Zones(ctx, ctx.old).read(p.old.zone.name), require(op.old))
 
 
 async def _activation(ctx: Context, op: Operation, step: Step) -> Decision:

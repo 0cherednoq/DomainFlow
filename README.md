@@ -38,6 +38,8 @@ asyncio.run(main())
 
 Use `hosts=("@", "www")` for relative names or `mappings` with `HostMapping` for explicit pairs. The default replacement leaves old records in place. When cleanup is requested, DomainFlow waits for required names and reports cleanup separately from the primary result.
 
+For a single site, `await flow.connect(new="api.new.test", target="203.0.113.10")` prepares an address without an old name. Use `await flow.migrate_dns("new.test")` to preserve an existing domain's zone during a change of DNS provider. Migration verifies the delegation and zone activation. Web checks apply to individual sites in `connect` and `replace`.
+
 ## Supply clients and checks
 
 Cloudflare supplies DNS and zone management. Namecheap supplies registration, delegation and DNS for domains it hosts. The application creates and closes the HTTP clients and controls credentials and account selection. This example uses `httpx`, which the application installs separately.
@@ -75,6 +77,8 @@ async def inspect_domain(domain):
 
 Pass `source_dns` for the current authoritative zone when moving DNS, and `old_dns` if the old name in a replacement uses another provider or account. `checks=` lets the application choose how to observe parent delegation and verify DNS readiness. DNS verification is enabled by default, while HTTP and HTTPS are opt-in. For web or certificate checks, supply `Checks(..., web=pinned_web_probe)` using `pinned_web_probe` from `domainflow.providers.checks.web`, or provide a compatible probe. Choose a probe and resolver appropriate for the names your application allows users to submit.
 
+Both built-in providers require a separate verification client for full workflows. A third-party DNS client can also implement the verification protocol itself. The built-in adapters support A, AAAA, CNAME, MX and TXT changes. A transfer stops if the active zone contains data the target cannot reproduce. Namecheap replaces the entire host list on writes. Keep one writer per zone even when different operations touch distinct names.
+
 Implement the structural protocols in `domainflow.ports` to use a third-party adapter. Pass instances directly to `DomainFlow`. Implement only the roles and optional capabilities the adapter supports. [The in-memory DNS and check adapters](https://github.com/0cherednoq/domainflow/blob/main/tests/test_flow.py) and [provider contract tests](https://github.com/0cherednoq/domainflow/blob/main/tests/test_provider_contract.py) show how to test these integrations without public DNS or live provider accounts.
 
 ## Preview, approve and resume
@@ -100,6 +104,8 @@ async def resume_slice(flow, payload, save_checkpoint):
 ```
 
 Use `next_run_at` to schedule another slice when the operation is `waiting`. Handle `action_required` before resuming. Recreate provider clients for a restarted process. Store checkpoints atomically and allow only one executor per operation. Checkpoints contain DNS data and account identifiers, so restrict access to them. DomainFlow rereads relevant state and can stop for an uncertain outcome or a stale plan. For callers without a checkpoint store, `advance` runs one slice and `run` waits between slices in the current process. `apply` starts and runs a plan.
+
+After a timeout, `await flow.run(flow.resume(operation))` opens a new waiting window and respects the provider's retry deadline. Use `flow.cancel(operation)` to stop future actions. For `stale_plan`, compare `operation.observed` (when available) with the approved snapshot and rebuild the plan. For `unknown_outcome`, check provider state before making a fresh decision. The application must authenticate saved state and authorize approvals. The plan digest detects accidental edits and provides no authentication.
 
 Disconnect removes planned records and preserves the zone, registration and delegation. A DNS-ready result covers the requested checks. The application still owns server routing, certificates, background scheduling and operation storage. Domain purchase, renewal, registration transfers and registrar DNSSEC management are outside the library's scope.
 

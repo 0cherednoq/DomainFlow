@@ -8,7 +8,7 @@ from domainflow.models import DomainFlowError
 from domainflow.models.operation import Operation, Plan, Result, SiteResult, Status, Step, Timing
 from domainflow.models.requests import DisconnectRequest, Sites
 
-from .actions import Decision, _live, check_site, reconcile
+from .actions import Decision, DriftError, _live, check_site, reconcile
 from .resources import Context, call, require
 
 _DONE = {"succeeded", "skipped", "failed"}
@@ -109,6 +109,8 @@ def _wait(ctx: Context, op: Operation, step: Step, reason: str) -> Operation:
 
 
 def _error(ctx: Context, op: Operation, step: Step, error: DomainFlowError) -> Operation:
+    if isinstance(error, DriftError):
+        op = op.model_copy(update={"observed": error.observed})
     failure = error.failure(step.id)
     step = step.model_copy(update={"error": failure})
     if error.retryable:

@@ -26,7 +26,7 @@ from domainflow.models.requests import (
 )
 from domainflow.ports import Activator, Delegator, ZoneCreator
 from domainflow.services.records import apply_local, cleanup_diff, copy_sites, diff
-from domainflow.services.records_plan import SITES, references
+from domainflow.services.records_plan import SITES, references, same_zone
 
 from .resources import Context, DelegationService, Zones, allowed, require
 
@@ -204,6 +204,14 @@ async def _prepare(ctx: Context, p: Plan) -> Plan:
     return p
 
 
+def _retained_dependency(cleanup: ChangeSet, final: Snapshot) -> bool:
+    selected = {c.before for c in cleanup.changes if c.before}
+    retiring = selected if same_zone(cleanup.snapshot.zone, final.zone) else set()
+    return any(
+        references(r, old.name) for r in final.records if r not in retiring for old in selected
+    )
+
+
 def _publish(ctx: Context, p: Plan, req: Sites, target: Snapshot) -> Plan:
     dns = require(ctx.dns)
     base = _after(p.preserve) if p.preserve else target
@@ -217,9 +225,7 @@ def _publish(ctx: Context, p: Plan, req: Sites, target: Snapshot) -> Plan:
         and any(d.name == r.name for d in p.desired)
     )
     p = p.model_copy(update={"publish": publish, "desired": expected})
-    if p.cleanup and any(
-        c.before and references(r, c.before.name) for c in p.cleanup.changes for r in final.records
-    ):
+    if p.cleanup and _retained_dependency(p.cleanup, final):
         cleanup = p.cleanup.model_copy(update={"blockers": (*p.cleanup.blockers, "shared_record")})
         p = p.model_copy(update={"cleanup": cleanup})
     return p
