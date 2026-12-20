@@ -22,6 +22,7 @@ SITE = "site.example"
 SERVERS = ("ns1.example", "ns2.example")
 SERVERS_IP = ("8.8.8.8", "8.8.4.4")
 SITE_IP = "1.1.1.1"
+SECOND_IP = "2606:4700:4700::1111"
 SOA = dns.rrset.from_text(
     "example.", 300, "IN", "SOA", "ns1.example. admin.example. 1 7200 3600 86400 300"
 )
@@ -146,6 +147,60 @@ async def test_parent_unknown_does_not_prove_clear_ds_or_registration() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("divergent_record", ["NS", "DS"])
+async def test_parent_checks_both_addresses_of_a_nameserver(divergent_record: str) -> None:
+    clients = Clients()
+    additional = "9.9.9.9"
+    clients.answers[(SERVERS[0], "A")] = [rr(SERVERS[0], "A", SERVERS_IP[0], additional)]
+    clients.direct_authority["NS"] = [rr(SITE, "NS", "ns1.example.")]
+
+    async def query(
+        request: dns.message.Message, address: str, request_timeout: float
+    ) -> tuple[dns.message.Message, bool]:
+        kind = request.question[0].rdtype.name
+        if address == additional:
+            if kind == "NS":
+                target = "ns2.example." if divergent_record == "NS" else "ns1.example."
+                return response(request, authority=[rr(SITE, "NS", target)], aa=False), False
+            if divergent_record == "DS":
+                return response(request, [rr(SITE, "DS", "60485 8 2 " + "a" * 64)]), False
+            return response(request, authority=[SOA]), False
+        return await clients.direct(request, address, request_timeout)
+
+    checks = Checks(clients.resolver, query=query)
+    if divergent_record == "NS":
+        with pytest.raises(DomainFlowError, match="verification_unavailable"):
+            await checks.delegation(SITE)
+    else:
+        assert (await checks.delegation(SITE)).ds is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("denial", ["nxdomain", "child_soa", "referral_with_ds"])
+async def test_parent_does_not_infer_clear_ds_from_conflicting_evidence(denial: str) -> None:
+    clients = Clients()
+    clients.direct_authority["NS"] = [rr(SITE, "NS", "ns1.example.")]
+    if denial == "referral_with_ds":
+        clients.direct_authority["NS"].append(rr(SITE, "DS", "60485 8 2 " + "a" * 64))
+
+    async def query(
+        request: dns.message.Message, address: str, request_timeout: float
+    ) -> tuple[dns.message.Message, bool]:
+        if request.question[0].rdtype == dns.rdatatype.DS:
+            authority = [SOA]
+            if denial == "child_soa":
+                authority.append(
+                    rr(SITE, "SOA", "ns1.example. admin.example. 1 7200 3600 86400 300")
+                )
+            rcode = dns.rcode.NXDOMAIN if denial == "nxdomain" else dns.rcode.NOERROR
+            return response(request, authority=authority, rcode=rcode), False
+        return await clients.direct(request, address, request_timeout)
+
+    observed = await Checks(clients.resolver, query=query).delegation(SITE)
+    assert observed.ds is (True if denial == "referral_with_ds" else None)
+
+
+@pytest.mark.asyncio
 async def test_rdap_is_fallback_when_parent_cannot_be_verified() -> None:
     clients = Clients()
     clients.direct_answers["NS"] = [rr(SITE, "NS", "ns1.example.")]
@@ -188,6 +243,18 @@ async def test_proxied_dns_uses_published_addresses() -> None:
     exposed_origin = (Record(name=SITE, type="A", content=SITE_IP, proxied=True),)
     assert not await clients.checks().dns(SITE, exposed_origin, SERVERS)
     clients.direct_answers.clear()
+    assert not await clients.checks().dns(SITE, expected, SERVERS)
+
+
+@pytest.mark.asyncio
+async def test_proxied_dns_does_not_accept_a_published_origin_from_a_sibling_rrset() -> None:
+    clients = Clients()
+    clients.direct_answers["A"] = [rr(SITE, "A", SITE_IP)]
+    clients.answers[(SITE, "AAAA")] = clients.direct_answers["AAAA"] = [rr(SITE, "AAAA", SECOND_IP)]
+    expected = (
+        Record(name=SITE, type="A", content="192.0.2.3", proxied=True),
+        Record(name=SITE, type="AAAA", content=SECOND_IP),
+    )
     assert not await clients.checks().dns(SITE, expected, SERVERS)
 
 
@@ -315,6 +382,50 @@ async def test_web_cancellation_is_propagated() -> None:
         await clients.checks().http(SITE)
 
 
+@pytest.mark.asyncio
+async def test_web_tries_other_public_address_after_timeout() -> None:
+    clients = Clients()
+    clients.answers[(SITE, "AAAA")] = [rr(SITE, "AAAA", SECOND_IP)]
+    clients.web.side_effect = [TimeoutError(), True]
+
+    assert await clients.checks().http(SITE)
+    assert [call.args[1] for call in clients.web.await_args_list] == [SITE_IP, SECOND_IP]
+
+
+@pytest.mark.asyncio
+async def test_dns_finishes_pending_queries_before_reporting_transport_failure() -> None:
+    clients = Clients()
+    pending = asyncio.Event()
+    finished = asyncio.Event()
+    suspended: asyncio.Task[object] | None = None
+
+    async def query(
+        request: dns.message.Message, address: str, request_timeout: float
+    ) -> tuple[dns.message.Message, bool]:
+        nonlocal suspended
+        if address == SERVERS_IP[0] and request.question[0].rdtype == dns.rdatatype.A:
+            suspended = asyncio.current_task()
+            pending.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                finished.set()
+        if request.question[0].rdtype == dns.rdatatype.AAAA:
+            await pending.wait()
+            raise RuntimeError("transport failed")
+        return await clients.direct(request, address, request_timeout)
+
+    try:
+        checks = Checks(clients.resolver, query=query)
+        with pytest.raises(DomainFlowError, match="verification_unavailable"):
+            await checks.dns(SITE, (), SERVERS)
+        assert finished.is_set()
+    finally:
+        if suspended is not None:
+            suspended.cancel()
+            await asyncio.gather(suspended, return_exceptions=True)
+
+
 @pytest.mark.parametrize("value", [0, -1, float("nan"), float("inf")])
 def test_check_timeout_is_finite_and_positive(value: float) -> None:
     with pytest.raises(ValueError, match="positive and finite"):
@@ -372,6 +483,7 @@ async def test_pinned_web_blocks_reserved_and_malformed_status(
     connect = AsyncMock()
     monkeypatch.setattr(asyncio, "open_connection", connect)
     assert not await pinned_web_probe(SITE, "2002::1", tls=True, certificate_only=True)
+    assert not await pinned_web_probe(SITE, "fec0::1", tls=True, certificate_only=True)
     assert not await pinned_web_probe(SITE, "224.0.0.1", tls=False, certificate_only=False)
     assert not await pinned_web_probe(SITE, SITE_IP, tls=False, certificate_only=True)
     connect.assert_not_awaited()

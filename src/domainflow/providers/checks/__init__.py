@@ -2,9 +2,9 @@
 
 import asyncio
 import math
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterable
 from contextlib import asynccontextmanager
-from typing import Protocol
+from typing import NamedTuple, Protocol
 
 import dns.asyncquery
 import dns.asyncresolver
@@ -35,6 +35,23 @@ class AuthoritativeQuery(Protocol):
     async def __call__(
         self, request: dns.message.Message, address: str, request_timeout: float, /
     ) -> tuple[dns.message.Message, bool]: ...
+
+
+class _ParentReply(NamedTuple):
+    nameservers: frozenset[str] | None
+    ds: bool | None
+    ds_nxdomain: bool
+
+
+async def _collect[T](calls: Iterable[Coroutine[object, object, T]]) -> list[T]:
+    tasks = [asyncio.create_task(call) for call in calls]
+    try:
+        return await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
 
 
 def _name(value: str) -> dns.name.Name:
@@ -90,14 +107,17 @@ def _authoritative(
             return frozenset()
     if reply.rcode() not in (dns.rcode.NOERROR, dns.rcode.NXDOMAIN):
         return None
-    # The parent must supply its own SOA as proof of DS absence.
-    soa = any(
-        rrset.rdtype == SOA
-        and rrset.rdclass == dns.rdataclass.IN
-        and (name.is_subdomain(rrset.name) if parent is None else rrset.name == parent)
+    soas = [
+        rrset
         for rrset in reply.authority
-    )
-    return frozenset() if soa and not reply.answer else None
+        if rrset.rdtype == SOA and rrset.rdclass == dns.rdataclass.IN
+    ]
+    if len(soas) != 1 or not soas[0] or reply.answer:
+        return None
+    zone = soas[0].name
+    # A child SOA does not establish the absence of DS at the parent.
+    relevant = name.is_subdomain(zone) if parent is None else zone == parent
+    return frozenset() if relevant else None
 
 
 class Checks:
@@ -146,7 +166,7 @@ class Checks:
         return _rrset_values(answer.rrset)
 
     async def _addresses(self, name: dns.name.Name) -> frozenset[str]:
-        ipv4, ipv6 = await asyncio.gather(*(self._resolve(name, kind) for kind in _ADDRESS_TYPES))
+        ipv4, ipv6 = await _collect(self._resolve(name, kind) for kind in _ADDRESS_TYPES)
         return ipv4 | ipv6
 
     async def _public_addresses(self, name: dns.name.Name) -> tuple[str, ...]:
@@ -160,55 +180,97 @@ class Checks:
         except (dns.exception.DNSException, OSError):
             return ()
 
-    async def _from_authority(
+    async def _query_address(
         self,
         name: dns.name.Name,
         rdtype: RdataType,
-        addresses: tuple[str, ...],
-        parent: dns.name.Name | None,
+        address: str,
+        request_timeout: float,
+    ) -> dns.message.Message | None:
+        request = dns.message.make_query(name, rdtype, flags=0, want_dnssec=rdtype == NS)
+        try:
+            async with asyncio.timeout(request_timeout):
+                reply, _ = await self._query(request, address, request_timeout)
+        except (dns.exception.DNSException, OSError):
+            return None
+        if not request.is_response(reply) or reply.flags & dns.flags.TC:
+            return None
+        return reply
+
+    async def _from_authority(
+        self, name: dns.name.Name, rdtype: RdataType, addresses: tuple[str, ...]
     ) -> frozenset[str] | None:
         for address in addresses:
-            request = dns.message.make_query(name, rdtype, flags=0)
-            try:
-                reply, _ = await self._query(request, address, self._timeout)
-            except (dns.exception.DNSException, OSError):
+            reply = await self._query_address(name, rdtype, address, self._timeout)
+            if reply is None:
                 continue
-            if not request.is_response(reply) or reply.flags & dns.flags.TC:
-                continue
-            values = _authoritative(reply, name, rdtype, parent)
+            values = _authoritative(reply, name, rdtype, None)
             if values is not None:
                 return values
         return None
 
-    async def _parent(self, name: dns.name.Name) -> Delegation:
-        parent = await dns.asyncresolver.zone_for_name(
-            name.parent(), resolver=self._resolver, lifetime=self._timeout
+    async def _parent_reply(
+        self, name: Name, parent: Name, address: str, request_timeout: float
+    ) -> _ParentReply:
+        ns, ds = await _collect(
+            self._query_address(name, kind, address, request_timeout) for kind in (NS, DS)
         )
-        nameservers = sorted(await self._resolve(parent, NS))
-        addresses = await asyncio.gather(*(self._authority_addresses(ns) for ns in nameservers))
-        ns, ds = await asyncio.gather(
-            *(
-                asyncio.gather(
-                    *(self._from_authority(name, rdtype, ips, parent) for ips in addresses)
-                )
-                for rdtype in (NS, DS)
+        nameservers = _authoritative(ns, name, NS, parent) if ns is not None else None
+        if ns is not None and nameservers and _rrset(ns.authority, name, DS):
+            return _ParentReply(nameservers, True, False)
+        ds_values = _authoritative(ds, name, DS, parent) if ds is not None else None
+        ds_nxdomain = (
+            ds is not None and ds_values == frozenset() and ds.rcode() == dns.rcode.NXDOMAIN
+        )
+        return _ParentReply(
+            nameservers, None if ds_values is None else bool(ds_values), ds_nxdomain
+        )
+
+    async def _parent(self, name: dns.name.Name, budget: float) -> Delegation:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + budget
+        parent = await dns.asyncresolver.zone_for_name(
+            name.parent(), resolver=self._resolver, lifetime=budget
+        )
+        nameservers = await self._resolve(parent, NS)
+        addresses = await _collect(self._authority_addresses(ns) for ns in sorted(nameservers))
+        # Leave time to use the other replies when one address exhausts its query budget.
+        timeout = 0.9 * (deadline - loop.time())
+        if timeout <= 0:
+            raise _available(name)
+        targets = sorted({address for group in addresses for address in group})
+        replies = dict(
+            zip(
+                targets,
+                await _collect(
+                    self._parent_reply(name, parent, address, timeout) for address in targets
+                ),
+                strict=True,
             )
         )
-        agreed = {values for values in ns if values is not None}
+        agreed = {reply.nameservers for reply in replies.values() if reply.nameservers is not None}
         if len(agreed) != 1:
             raise _available(name)
-        has_ds = True if any(ds) else False if ds and all(item is not None for item in ds) else None
-        return Delegation(nameservers=tuple(sorted(agreed.pop())), ds=has_ds)
+        observed = agreed.pop()
+        has_ds = None
+        if any(reply.ds is True for reply in replies.values()):
+            has_ds = True
+        elif not (observed and any(reply.ds_nxdomain for reply in replies.values())) and all(
+            any(replies[address].ds is False for address in group) for group in addresses
+        ):
+            has_ds = False
+        return Delegation(nameservers=tuple(sorted(observed)), ds=has_ds)
 
     async def delegation(self, domain: str) -> Delegation:
         name = _name(domain)
         async with self._observation(name):
             if self._rdap is None:
-                return await self._parent(name)
+                return await self._parent(name, self._timeout)
             try:
                 # Reserve time for the independently supplied registry client.
-                async with asyncio.timeout(self._timeout / 2):
-                    return await self._parent(name)
+                budget = self._timeout / 2
+                async with asyncio.timeout(budget):
+                    return await self._parent(name, budget)
             except Exception:
                 observed = await self._rdap(name.to_text(True))
                 return observed.model_copy(update={"source": "rdap"})
@@ -217,8 +279,8 @@ class Checks:
         self, name: dns.name.Name, nameserver: str
     ) -> dict[RdataType, frozenset[str]]:
         addresses = await self._authority_addresses(nameserver)
-        results = await asyncio.gather(
-            *(self._from_authority(name, kind, addresses, None) for kind in _ROUTE_TYPES)
+        results = await _collect(
+            self._from_authority(name, kind, addresses) for kind in _ROUTE_TYPES
         )
         if any(values is None for values in results):
             raise _available(name)
@@ -227,7 +289,7 @@ class Checks:
         }
 
     async def _recursive_routes(self, name: Name) -> dict[RdataType, frozenset[str]]:
-        results = await asyncio.gather(*(self._resolve(name, kind) for kind in _ROUTE_TYPES))
+        results = await _collect(self._resolve(name, kind) for kind in _ROUTE_TYPES)
         return dict(zip(_ROUTE_TYPES, results, strict=True))
 
     async def dns(
@@ -242,7 +304,7 @@ class Checks:
         ):
             raise DomainFlowError("invalid_expected_records", role="verification")
         async with self._observation(host):
-            observations = await asyncio.gather(*(self._routes(host, ns) for ns in nameservers))
+            observations = await _collect(self._routes(host, ns) for ns in nameservers)
             if not expected:
                 # Cleanup checks the authorities, independently of positively cached answers.
                 return all(not any(routes.values()) for routes in observations)
@@ -258,9 +320,8 @@ class Checks:
     ) -> bool:
         published = await self._recursive_routes(name)
         addresses = published[A] | published[AAAA]
-        origins = {
-            record.content for record in expected if record.proxied and record.type in {"A", "AAAA"}
-        }
+        # Proxying applies to all address records at the name.
+        origins = {record.content for record in expected if record.type in {"A", "AAAA"}}
         return (
             bool(addresses)
             and not published[CNAME]
@@ -285,8 +346,8 @@ class Checks:
         }
         if all(routes == wanted for routes in observations):
             if wanted[CNAME]:
-                aliases, addresses = await asyncio.gather(
-                    self._resolve(name, CNAME), self._addresses(name)
+                aliases, addresses = await _collect(
+                    [self._resolve(name, CNAME), self._addresses(name)]
                 )
                 return aliases == wanted[CNAME] and bool(addresses)
             return await self._recursive_routes(name) == wanted
@@ -294,13 +355,14 @@ class Checks:
             return False
         # DNS-only flattening publishes the target's address RRsets directly at the alias.
         target = dns.name.from_text(next(iter(wanted[CNAME])))
-        recursive, ipv4, ipv6 = await asyncio.gather(
-            self._recursive_routes(name), self._resolve(target, A), self._resolve(target, AAAA)
-        )
-        flattened = {A: ipv4, AAAA: ipv6, CNAME: frozenset[str]()}
+        async with asyncio.TaskGroup() as group:
+            recursive = group.create_task(self._recursive_routes(name))
+            ipv4 = group.create_task(self._resolve(target, A))
+            ipv6 = group.create_task(self._resolve(target, AAAA))
+        flattened = {A: ipv4.result(), AAAA: ipv6.result(), CNAME: frozenset[str]()}
         return (
-            bool(ipv4 or ipv6)
-            and recursive == flattened
+            bool(flattened[A] or flattened[AAAA])
+            and recursive.result() == flattened
             and all(routes == flattened for routes in observations)
         )
 

@@ -24,6 +24,7 @@ def public_address(value: str) -> bool:
         return False
     return not isinstance(address, IPv6Address) or (
         address.scope_id is None
+        and not address.is_site_local
         and address.ipv4_mapped is None
         and not any(address in prefix for prefix in _TRANSITION)
     )
