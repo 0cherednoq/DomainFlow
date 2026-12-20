@@ -1,93 +1,62 @@
 # DomainFlow
 
-DomainFlow is an asynchronous Python 3.12+ library for planning and applying DNS changes. It can inspect a domain, connect or disconnect site names, replace selected names across domains, or move a domain's authoritative DNS to another provider. The caller supplies provider clients and can preview the plan, record approvals and resume from a JSON checkpoint.
+DomainFlow is an async Python 3.12+ library for managing DNS. In this example, **Namecheap** is the registrar and **Cloudflare** hosts DNS.
 
-## Install
+## Replace a domain
 
-Install from a checkout with `pip install .` or `uv sync --locked`. Add the DNS verification adapter with `pip install '.[checks]'` or `uv sync --locked --extra checks`. Once published, the corresponding package commands are `pip install domainflow` and `pip install 'domainflow[checks]'`.
+You're moving a site from `old.test` to `new.test`. The server IP is `203.0.113.10`. With [configured clients](#configure-the-clients), pass all three values directly to `replace()`.
 
-## Try it without credentials
+```python
+from domainflow import DomainFlow
+from domainflow.providers import Cloudflare, Namecheap
+from domainflow.providers.checks import Checks
 
-Run the application examples against simulated providers from a checkout. These tests exercise configuration, HTTP client lifetime and checkpoint recovery without network access.
+
+async def move_site(cloudflare: Cloudflare, namecheap: Namecheap, checks: Checks):
+    flow = DomainFlow(
+        dns=cloudflare.dns,
+        registrar=namecheap.registrar,
+        checks=checks,
+    )
+    return await flow.replace(
+        old="old.test",
+        new="new.test",
+        target="203.0.113.10",
+    )
+```
+
+This call **can write DNS records**. It assumes you own `new.test` and its DNS is already on Cloudflare. On success, `new.test` points to the server. The records for `old.test` stay in place by default. Check the returned status for `succeeded` or `action_required`.
+
+- To include `www.new.test`, add `hosts=("@", "www")` to `replace()`.
+- To copy the old site's DNS routes, omit `target`.
+- If Namecheap also hosts DNS for `new.test`, add `source_dns=namecheap.dns` to `DomainFlow()` to preserve the zone before switching nameservers.
+
+## Configure the clients
+
+Install from a checkout with `pip install '.[checks]'` or run `uv sync --locked` to include the example dependencies.
+
+Your application creates the clients once. [bootstrap.py](https://github.com/0cherednoq/DomainFlow/blob/main/examples/production/bootstrap.py) shows how to build Cloudflare, Namecheap and DNS checks from [Pydantic Settings](https://github.com/0cherednoq/DomainFlow/blob/main/examples/production/settings.py). Keep the Cloudflare token and Namecheap API key in a secret manager. Pass domains and the server IP with each request.
+
+## Preview without changing DNS
+
+From a checkout, copy the [settings template](https://github.com/0cherednoq/DomainFlow/blob/main/examples/production/.env.example) to `.env` in the repository root and fill in the provider settings. Replace the sample domains and IP below with your own. The command reads live provider data and prints a summary.
 
 ```sh
-uv sync --locked
-uv run --locked pytest -q tests/test_production.py tests/test_worker_example.py
+uv run --locked --env-file .env python -m examples.production --old old.test --new new.test --target 203.0.113.10
 ```
 
-## Integrate with an application
+To try the examples offline without credentials, run `uv run --locked pytest -q tests/test_production.py tests/test_worker_example.py`.
 
-[The production example](https://github.com/0cherednoq/DomainFlow/tree/main/examples/production) shows how to load Pydantic Settings, share HTTP clients across jobs and resume a replacement. It uses Cloudflare for the receiving zone and optionally Namecheap for registration and the current DNS of the new domain.
-
-| Application module | Responsibility |
-| --- | --- |
-| [settings.py](https://github.com/0cherednoq/DomainFlow/blob/main/examples/production/settings.py) | Validate environment variables once at startup. Keep tokens and keys in secret fields. |
-| [bootstrap.py](https://github.com/0cherednoq/DomainFlow/blob/main/examples/production/bootstrap.py) | Open separate HTTP pools, construct providers and DNS checks, inject them into `DomainFlow` and close the pools on exit. |
-| [worker.py](https://github.com/0cherednoq/DomainFlow/blob/main/examples/production/worker.py) | Run an operation with a supplied facade and checkpoint writer. Stop if a save fails. |
-
-The application installs `httpx` and `pydantic-settings` alongside `domainflow[checks]`. From a checkout, `uv sync --locked` includes all example dependencies. See the [environment template](https://github.com/0cherednoq/DomainFlow/blob/main/examples/production/.env.example) and [read-only preview command](https://github.com/0cherednoq/DomainFlow/blob/main/examples/production/README.md#preview-a-replacement).
-
-### Preview changes with shared clients
-
-Open one context per account pair for the lifetime of the worker. Supply domains, host selections and targets as validated job data. Handlers receive the facade and have no dependency on how credentials are stored.
-
-```python
-from collections.abc import Sequence
-
-from domainflow import DomainFlow, Plan, ReplaceRequest
-from examples.production.bootstrap import open_flow
-from examples.production.settings import load_settings
-
-
-async def preview(flow: DomainFlow, request: ReplaceRequest) -> Plan:
-    return await flow.plan(request)
-
-
-async def preview_batch(requests: Sequence[ReplaceRequest]) -> list[Plan]:
-    settings = load_settings()
-    async with open_flow(settings) as flow:
-        return [await preview(flow, request) for request in requests]
-```
-
-A replacement selects one hostname by default. Use `hosts` for relative names or `mappings` for explicit pairs. If `target` is omitted, DomainFlow copies the selected routes from the old zone. Old records stay in place unless cleanup is requested. Use `old_dns` for a separate old account and `source_dns` to preserve the new domain's existing zone during delegation.
-
-### Approve and resume a job
-
-Review the full plan, including warnings, blockers, expected records and nameservers. Your application authenticates the operator and records their decision. The example accepts only the tokens supplied by the caller. Persist each revision atomically under an exclusive lease.
-
-```python
-from domainflow import DomainFlow, Operation, Plan
-from examples.production.worker import Save, begin, run_slice
-
-
-async def start_reviewed_job(
-    flow: DomainFlow, plan: Plan, approved_tokens: tuple[str, ...], save: Save
-) -> Operation:
-    reviewed = plan.confirm(*approved_tokens)
-    operation = await begin(flow, reviewed, save)
-    return await run_slice(flow, operation, save)
-
-
-async def resume_job(flow: DomainFlow, payload: str, save: Save) -> Operation:
-    operation = Operation.model_validate_json(payload)
-    return await run_slice(flow, operation, save)
-```
-
-Schedule another slice at `next_run_at` for `waiting`. A newly created zone can require another decision when its exact nameservers become known. For `action_required`, resolve the cause and persist any new approvals before continuing. After a timeout, `flow.resume(operation)` renews the waiting window while preserving provider limits. Use `flow.cancel(operation)` to stop future actions.
-
-For `stale_plan`, compare the observed state with the approved snapshot and build a fresh plan. For `unknown_outcome`, check the actual resource before authorizing another action. A replacement can finish with a ready new domain and incomplete cleanup. Inspect `primary`, `cleanup` and `remaining` on the result. Protect stored checkpoints against unauthorized reads and modifications.
-
-## Choose a workflow
+## Other workflows
 
 | Goal | API |
 | --- | --- |
-| Read selected facts without mutations | `inspect` |
-| Prepare names without an old site | `connect` |
-| Move selected names and optionally clean up old routes | `replace` |
-| Remove reviewed routes while retaining the zone and registration | `disconnect` |
-| Preserve a domain's zone while changing authoritative DNS | `migrate_dns` |
-| Persist each checkpoint or run a bounded slice | `plan`, `start`, `execute`, `advance` |
-| Wait in the current process | `apply`, `run` |
+| Check a domain's registration and DNS | `await flow.inspect("new.test")` |
+| Point a new site at a server | `await flow.connect("new.test", target="203.0.113.10")` |
+| Move DNS providers and keep the same domain | `await flow.migrate_dns("new.test")` |
+| Remove selected routes and keep the zone | `await flow.disconnect("new.test")` |
+
+See the [application guide](https://github.com/0cherednoq/DomainFlow/blob/main/examples/production/README.md) for a Python preview, changes that need approval and how to resume an interrupted operation.
 
 The built-in adapters support A, AAAA, CNAME, MX and TXT changes. A transfer stops if it cannot reproduce live records. Use a single writer per zone. Namecheap replaces the complete host list on writes.
 

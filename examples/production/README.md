@@ -1,6 +1,6 @@
 # Integrate DomainFlow into a worker
 
-This example uses Cloudflare for the destination zone. You can add Namecheap as the registrar and, independently, select it as the existing DNS provider for the destination domain. Your application owns credentials, operator approval, scheduling and storage.
+This example uses Cloudflare for the destination zone. You can add Namecheap as the registrar and, independently, select it as the existing DNS provider for the destination domain. Pass the old domain, new domain and server IP directly to each call. Keep the Cloudflare API token and Namecheap API key in your secret manager.
 
 ## Verify the integration offline
 
@@ -26,7 +26,7 @@ Inject the following settings into the process at startup. Use your deployment's
 | `DOMAINFLOW_CLOUDFLARE__API_TOKEN` | Secret token scoped to the operations and zones this worker needs |
 | `DOMAINFLOW_NAMECHEAP__API_USER` | API user for the optional registrar account |
 | `DOMAINFLOW_NAMECHEAP__API_KEY` | Secret for the selected Namecheap environment |
-| `DOMAINFLOW_NAMECHEAP__CLIENT_IP` | IPv4 address authorized for that account |
+| `DOMAINFLOW_NAMECHEAP__CLIENT_IP` | IPv4 address of the API caller authorized by Namecheap. The website IP goes in `--target` |
 | `DOMAINFLOW_NAMECHEAP__SANDBOX` | Required for Namecheap. Set explicitly to `true` or `false` |
 | `DOMAINFLOW_NAMECHEAP__AS_SOURCE` | Default `false`. Set to `true` only when Namecheap currently hosts the new domain's authoritative DNS |
 | `DOMAINFLOW_REQUEST_TIMEOUT` | Positive timeout in seconds. Default 10 |
@@ -40,33 +40,46 @@ For local use, copy [`.env.example`](.env.example) to `.env` at the repository r
 
 ## Preview a replacement
 
-The following Bash example takes the old and new domains and the target IP from the job input. Set `OLD_DOMAIN`, `NEW_DOMAIN` and `TARGET_IP` in your shell first. The command makes **read-only network requests** and never applies a plan.
+Replace `old.test`, `new.test` and `203.0.113.10` with your own values. This command makes **read-only network requests** for the root domain and `www`.
 
 ```bash
 uv run --locked --env-file .env python -m examples.production \
-  --old "$OLD_DOMAIN" --new "$NEW_DOMAIN" --target "$TARGET_IP" \
+  --old old.test --new new.test --target 203.0.113.10 \
   --host @ --host www
 ```
 
 Omit `--target` to copy the selected old routes. Omit `--host` to select only the specified name. The output is a JSON summary with site, record change, step, warning, approval and blocker counts. If `zone_creation` is true, record changes are recalculated after creation. Exit code 0 means the preview has no blockers. Code 1 means a blocked or unavailable preview. Code 2 means invalid arguments or configuration. A successful preview grants no approval.
 
-## Share clients across jobs
+## Preview in Python
 
-Open [`open_flow`](bootstrap.py) once per event loop and account pair at application startup. Pass the yielded facade to handlers. On shutdown, drain the handlers before leaving the context. Both HTTP pools close on exit, even when the second client fails to start. Rotate credentials by replacing the context after in-flight work drains.
+With the provider settings in your process environment, run this example from the repository root. [`open_flow`](bootstrap.py) creates the Cloudflare and optional Namecheap clients and closes them on exit.
 
 ```python
-from collections.abc import Awaitable, Callable
+import asyncio
 
-from domainflow import DomainFlow
+from domainflow import ReplaceRequest
 from examples.production.bootstrap import open_flow
 from examples.production.settings import load_settings
 
 
-async def serve(consume: Callable[[DomainFlow], Awaitable[None]]) -> None:
-    settings = load_settings()
-    async with open_flow(settings) as flow:
-        await consume(flow)
+async def main() -> None:
+    async with open_flow(load_settings()) as flow:
+        request = ReplaceRequest(
+            old="old.test",
+            new="new.test",
+            target="203.0.113.10",
+            hosts=("@", "www"),
+        )
+        plan = await flow.plan(request)
+        print(f"Steps: {len(plan.steps)}, blockers: {len(plan.blockers)}")
+
+
+asyncio.run(main())
 ```
+
+## Share clients across jobs
+
+For a long-running worker, open one context per event loop and account pair at startup. Pass `flow` to each handler. Let active jobs finish before closing the context or rotating credentials.
 
 For a different old account, pass its DNS client as `old_dns=` to `open_flow`. The caller closes that client. The default old account is the target account. `source_dns` preserves the current records of the **new** domain before a change of nameservers. For another source provider, change the wiring in `bootstrap.py`. Do not put clients in settings or request payloads.
 
@@ -81,13 +94,25 @@ The example disables redirects and environment-derived HTTP proxy settings. Conf
 5. Reschedule `waiting` at `next_run_at`. Route `action_required` to the operator. If new approvals are needed, persist the updated operation after `operation.confirm(*approved_tokens)`. Check the remaining records on `partial`. Investigate `unknown_outcome` before authorizing any new action.
 
 ```python
-from domainflow import DomainFlow, Operation
-from examples.production.worker import Save, run_slice
+from domainflow import DomainFlow, Operation, Plan
+from examples.production.worker import Save, begin, run_slice
+
+
+async def start_reviewed_job(
+    flow: DomainFlow, plan: Plan, approved_tokens: tuple[str, ...], save: Save
+) -> Operation:
+    reviewed = plan.confirm(*approved_tokens)
+    operation = await begin(flow, reviewed, save)
+    return await run_slice(flow, operation, save)
 
 
 async def resume_job(flow: DomainFlow, payload: str, save: Save) -> Operation:
     operation = Operation.model_validate_json(payload)
     return await run_slice(flow, operation, save)
 ```
+
+A newly created zone can require another decision once its nameservers are known. After a timeout, `flow.resume(operation)` renews the waiting window while preserving provider limits. Use `flow.cancel(operation)` to stop future actions.
+
+For `stale_plan`, compare the observed state with the approved snapshot and build a fresh plan. A replacement can finish with a ready new domain and incomplete cleanup. Inspect `primary`, `cleanup` and `remaining` on the result.
 
 The application supplies the lease, the persistent store and the authenticated operator interface. The example contains no background worker or default storage backend.
