@@ -81,7 +81,25 @@ class Verification(Protocol):
 
 
 @runtime_checkable
-class WebChecks(Protocol):
+class HTTPCheck(Protocol):
     async def http(self, name: str) -> bool: ...
+
+
+@runtime_checkable
+class HTTPSCheck(Protocol):
     async def https(self, name: str) -> bool: ...
+
+
+@runtime_checkable
+class CertificateCheck(Protocol):
     async def certificate(self, name: str) -> bool: ...
+
+
+@runtime_checkable
+class CustomCheck(Protocol):
+    async def custom(self, name: str) -> bool: ...
+
+
+@runtime_checkable
+class WebChecks(HTTPCheck, HTTPSCheck, CertificateCheck, Protocol):
+    """Combined web capabilities for clients supporting all three probes."""

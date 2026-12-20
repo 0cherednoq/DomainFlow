@@ -79,6 +79,23 @@ Pass `source_dns` for the current authoritative zone when moving DNS, and `old_d
 
 Both built-in providers require a separate verification client for full workflows. A third-party DNS client can also implement the verification protocol itself. The built-in adapters support A, AAAA, CNAME, MX and TXT changes. A transfer stops if the active zone contains data the target cannot reproduce. Namecheap replaces the entire host list on writes. Keep one writer per zone even when different operations touch distinct names.
 
+The verification client may also supply `async def custom(self, name: str) -> bool`. Set `verify_custom=True` on a connection or replacement to require that check for each selected site. To try it without network access, reuse the offline adapters above.
+
+```python
+class SiteChecks(Probe):
+    async def custom(self, name):
+        return name in {"new.test", "www.new.test"}
+
+
+async def check_site():
+    flow = DomainFlow(dns=Memory(), checks=SiteChecks())
+    result = await flow.connect("new.test", target="203.0.113.10", verify_custom=True)
+    assert result.sites[0].passed == ("dns", "custom")
+
+
+asyncio.run(check_site())
+```
+
 Implement the structural protocols in `domainflow.ports` to use a third-party adapter. Pass instances directly to `DomainFlow`. Implement only the roles and optional capabilities the adapter supports. [The in-memory DNS and check adapters](https://github.com/0cherednoq/domainflow/blob/main/tests/test_flow.py) and [provider contract tests](https://github.com/0cherednoq/domainflow/blob/main/tests/test_provider_contract.py) show how to test these integrations without public DNS or live provider accounts.
 
 ## Preview, approve and resume
@@ -106,6 +123,8 @@ async def resume_slice(flow, payload, save_checkpoint):
 Use `next_run_at` to schedule another slice when the operation is `waiting`. Handle `action_required` before resuming. Recreate provider clients for a restarted process. Store checkpoints atomically and allow only one executor per operation. Checkpoints contain DNS data and account identifiers, so restrict access to them. DomainFlow rereads relevant state and can stop for an uncertain outcome or a stale plan. For callers without a checkpoint store, `advance` runs one slice and `run` waits between slices in the current process. `apply` starts and runs a plan.
 
 After a timeout, `await flow.run(flow.resume(operation))` opens a new waiting window and respects the provider's retry deadline. Use `flow.cancel(operation)` to stop future actions. For `stale_plan`, compare `operation.observed` (when available) with the approved snapshot and rebuild the plan. For `unknown_outcome`, check provider state before making a fresh decision. The application must authenticate saved state and authorize approvals. The plan digest detects accidental edits and provides no authentication.
+
+If a temporary read error prevents planning, `plan.inspection_error` records it. Running this plan schedules a retry and builds the concrete steps once the read succeeds. A replacement can also finish with `primary="succeeded"` and `cleanup="partial"`. When access to the old account is restored, supply that client and resume the saved operation. Review the newly discovered cleanup actions before approving them.
 
 Disconnect removes planned records and preserves the zone, registration and delegation. A DNS-ready result covers the requested checks. The application still owns server routing, certificates, background scheduling and operation storage. Domain purchase, renewal, registration transfers and registrar DNSSEC management are outside the library's scope.
 

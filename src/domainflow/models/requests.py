@@ -43,6 +43,7 @@ class Policy(Value):
     verify_dns: bool = True
     verify_http: bool = False
     verify_https: bool = False
+    verify_custom: bool = False
     create_records_before_ns: bool = True
 
 
@@ -110,7 +111,13 @@ class ReplaceRequest(Sites):
             raise ValueError("Mapping outside selected domain")
         if {p.old for p in self.pairs}.intersection(self.destinations):
             raise ValueError("Overlapping routes")
-        if not (self.verify_dns or self.verify_http or self.verify_https or self.keep_old_records):
+        if not (
+            self.verify_dns
+            or self.verify_http
+            or self.verify_https
+            or self.verify_custom
+            or self.keep_old_records
+        ):
             raise ValueError("Cleanup requires verification")
         return self
 

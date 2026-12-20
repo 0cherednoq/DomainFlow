@@ -13,6 +13,7 @@ from domainflow import (
     Operation,
     Record,
     ReplaceRequest,
+    Snapshot,
     Timing,
     Zone,
 )
@@ -305,6 +306,17 @@ async def test_a18_probe_contract_requires_real_boolean_success() -> None:
     assert result.reason == "invalid_response" and old.log == []
 
 
+async def _direct_write(action: str, flow: DomainFlow, snap: Snapshot) -> None:
+    if action == "create":
+        await flow.zones.create(NEW)
+    elif action == "delete":
+        await flow.zones.delete(snap, confirmation=flow.zones.deletion_token(snap))
+    else:
+        await flow.delegation.set_nameservers(
+            NEW, NS, confirmation=flow.delegation.token(NEW, OTHER, NS)
+        )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("lost", ["access", "activation"])
 async def test_a09_zone_cannot_downgrade_between_writes(lost: str) -> None:
@@ -333,7 +345,8 @@ async def test_a08_old_origin_must_still_be_authoritative() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a13_keep_old_retry_after_until_cleanup_inspection() -> None:
+@pytest.mark.parametrize("exists", [True, False])
+async def test_a13_keep_old_retry_after_until_cleanup_inspection(exists: bool) -> None:
     clock = Time()
     reads: list[float] = []
 
@@ -345,13 +358,18 @@ async def test_a13_keep_old_retry_after_until_cleanup_inspection() -> None:
             return await super().list_zones()
 
     dns = Memory()
+    dns.exists = exists
     old = Busy(OLD, A)
     flow = DomainFlow(dns=dns, checks=Probe(), clock=clock, old_dns=old)
     op = await flow.start(
         await flow.plan(ReplaceRequest(old=OLD, new=NEW, target=IP, keep_old_records=False))
     )
     waiting = await flow.advance(op)
-    assert waiting.status == "waiting" and reads == [0] and dns.log == ["write"]
+    assert (
+        waiting.status == "waiting"
+        and reads == [0]
+        and dns.log == (["write"] if exists else ["create", "write"])
+    )
     assert await flow.advance(waiting, force=True) == waiting
     result = await flow.run(waiting)
     assert result.reason == "confirmation_required" and reads[1] == 30
@@ -397,3 +415,161 @@ async def test_a06_compare_preserved_evidence_before_registrar_even_if_journal_d
     damaged = paused.model_copy(update={"current": original}).confirm(*plan.confirmations)
     result = await flow.run(damaged)
     assert result.reason == "stale_plan" and "delegate" not in target.log
+
+
+@pytest.mark.asyncio
+async def test_a03_no_ns_but_registrar_proves_registration() -> None:
+    dns, checks = Memory(), Probe()
+    checks.parent = Delegation(nameservers=(), ds=False)
+    flow = DomainFlow(dns=dns, checks=checks, registrar=Registry(checks, dns))
+    plan = await flow.plan(ConnectRequest(new=NEW, target=IP))
+    assert not plan.blockers and plan.confirmations
+    assert (await flow.apply(plan.confirm(*plan.confirmations))).status == "succeeded"
+
+
+@pytest.mark.asyncio
+async def test_a10_reconcile_lost_direct_responses() -> None:
+    class LostRegistry(Registry):
+        async def set_nameservers(self, domain: str, nameservers: tuple[str, ...]) -> None:
+            await super().set_nameservers(domain, nameservers)
+            raise TimeoutError("hidden")
+
+    class LostDNS(Memory):
+        async def delete_zone(self, zone: Zone) -> None:
+            await super().delete_zone(zone)
+            raise TimeoutError("hidden")
+
+    dns, checks = LostDNS(), Probe()
+    checks.parent = Delegation(nameservers=OTHER, ds=False)
+    flow = DomainFlow(dns=dns, registrar=LostRegistry(checks, dns), checks=checks)
+    token = flow.delegation.token(NEW, OTHER, NS)
+    await flow.delegation.set_nameservers(NEW, NS, confirmation=token)
+    snap = dns.snapshot
+    await flow.zones.delete(snap, confirmation=flow.zones.deletion_token(snap))
+    assert not dns.exists and dns.log == ["delegate"]
+
+
+@pytest.mark.asyncio
+async def test_a17_a18_only_requested_verification_capabilities_needed() -> None:
+    class Partial:
+        async def delegation(self, domain: str) -> Delegation:
+            assert domain == NEW
+            return Delegation(nameservers=NS)
+
+        async def dns(
+            self, name: str, expected: tuple[Record, ...], nameservers: tuple[str, ...]
+        ) -> bool:
+            return name == NEW and bool(expected) and nameservers == NS
+
+        async def http(self, name: str) -> bool:
+            return name == NEW
+
+        async def custom(self, name: str) -> bool:
+            return name == NEW
+
+    flow = DomainFlow(dns=Memory(), checks=Partial(), clock=Time())
+    result = await flow.connect(NEW, target=IP, verify_http=True, verify_custom=True)
+    assert result.status == "succeeded"
+    assert result.sites[0].passed == ("dns", "http", "custom")
+    assert (
+        "custom"
+        in Operation.model_validate_json(result.operation.model_dump_json()).steps[-1].passed
+    )
+    assert (await flow.inspect(NEW, checks=("custom",))).observations[0].value is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lost", [True, False])
+@pytest.mark.parametrize("action", ["create", "delete", "delegate"])
+async def test_a10_failed_readback_never_denies_possible_write(action: str, lost: bool) -> None:
+    committed = False
+
+    def after_write() -> None:
+        nonlocal committed
+        committed = True
+        if lost:
+            raise TimeoutError
+
+    def check_limit() -> None:
+        if committed:
+            raise DomainFlowError("rate_limit", retryable=True, retry_after=30)
+
+    class Registrar(Registry):
+        async def get_nameservers(self, domain: str) -> tuple[str, ...]:
+            check_limit()
+            return await super().get_nameservers(domain)
+
+        async def set_nameservers(self, domain: str, nameservers: tuple[str, ...]) -> None:
+            await super().set_nameservers(domain, nameservers)
+            after_write()
+
+    class DNS(Memory):
+        async def list_zones(self) -> tuple[Zone, ...]:
+            check_limit()
+            return await super().list_zones()
+
+        async def create_zone(self, name: str) -> Zone:
+            value = await super().create_zone(name)
+            after_write()
+            return value
+
+        async def delete_zone(self, zone: Zone) -> None:
+            await super().delete_zone(zone)
+            after_write()
+
+    dns, checks = DNS(), Probe()
+    dns.exists = action != "create"
+    checks.parent = Delegation(nameservers=OTHER, ds=False)
+    flow = DomainFlow(dns=dns, checks=checks, registrar=Registrar(checks, dns))
+    with pytest.raises(DomainFlowError, match="rate_limit") as error:
+        await _direct_write(action, flow, dns.snapshot)
+    assert committed and error.value.outcome == "unknown" and error.value.retry_after == 30
+
+
+@pytest.mark.asyncio
+async def test_a15_run_budget_can_expire_during_checkpoint_persistence() -> None:
+    clock, dns = Time(), Memory()
+    flow = DomainFlow(dns=dns, checks=Probe(), clock=clock, timing=Timing(budget=2))
+    op = await flow.start(await flow.plan(ConnectRequest(new=NEW, target=IP)))
+    async for state in flow.execute(op):
+        if state.intent:
+            clock.elapsed = 3
+    assert state.reason == "budget" and not dns.log and not state.intent
+    assert (await flow.run(state)).status == "succeeded" and dns.log == ["write"]
+
+
+@pytest.mark.asyncio
+async def test_a10_a16_resume_at_each_boundary_through_cutover_and_cleanup() -> None:
+    from tests.test_migration import initial_zones
+
+    target, source, checks = initial_zones()
+    old = Memory(OLD, A)
+    reg = Registry(checks, target)
+    clock = Time()
+
+    def client() -> DomainFlow:
+        return DomainFlow(
+            dns=target, source_dns=source, old_dns=old, registrar=reg, checks=checks, clock=clock
+        )
+
+    flow = client()
+    plan = await flow.plan(ReplaceRequest(old=OLD, new=NEW, keep_old_records=False))
+    state = await flow.start(plan.confirm(*plan.confirmations))
+    intents = []
+    receipts = []
+    for _ in range(60):
+        stream = client().execute(state)
+        current = await anext(stream)
+        if current.intent and current.outcome is None:
+            intents.append(current.intent)
+            assert Operation.model_validate_json(current.model_dump_json()) == current
+            current = await anext(stream)
+            assert current.outcome == "applied"
+            receipts.append(current.intent)
+        await stream.aclose()
+        state = Operation.model_validate_json(current.model_dump_json())
+        if state.status != "running":
+            break
+    assert state.status == "succeeded"
+    assert receipts == intents and len(set(intents)) == len(intents) == 6
+    assert target.log.count("delegate") == 1 and old.log == ["delete"]

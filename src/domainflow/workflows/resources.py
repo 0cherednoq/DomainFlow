@@ -19,11 +19,14 @@ from domainflow.models import (
 from domainflow.models.hosts import hostname
 from domainflow.ports import (
     DNS,
+    CertificateCheck,
     Clock,
+    CustomCheck,
     Delegator,
+    HTTPCheck,
+    HTTPSCheck,
     Registrar,
     Verification,
-    WebChecks,
     ZoneCreator,
     ZoneDeleter,
     ZoneFinder,
@@ -71,6 +74,23 @@ async def call[T](ctx: Context, task: Awaitable[T]) -> T:
             return await task
     except (TimeoutError, OSError):
         raise DomainFlowError("network_error", retryable=True, outcome="unknown") from None
+
+
+async def _readback[T](task: Awaitable[T]) -> T:
+    """A failed verification cannot establish that the preceding write was rejected."""
+    try:
+        return await task
+    except DomainFlowError as error:
+        failure = DomainFlowError(
+            error.code,
+            provider=error.provider,
+            role=error.role,
+            resource=error.resource,
+            retryable=error.retryable,
+            retry_after=error.retry_after,
+            outcome="unknown",
+        )
+    raise failure
 
 
 async def poll(ctx: Context, probe: Callable[[], Awaitable[bool]], limit: float) -> None:
@@ -138,12 +158,12 @@ class Zones:
         try:
             zone = await call(self.ctx, provider.create_zone(hostname(name)))
         except DomainFlowError as error:
-            if error.outcome == "unknown" and (found := await self.find(name)):
+            if error.outcome != "not_applied" and (found := await _readback(self.find(name))):
                 return found
             raise
-        saved = await self.get(name)
+        saved = await _readback(self.get(name))
         if saved.id != zone.id:
-            raise DomainFlowError("stale_plan")
+            raise DomainFlowError("stale_plan", outcome="unknown")
         return saved
 
     async def ensure(self, name: str) -> Zone:
@@ -169,8 +189,16 @@ class Zones:
             raise DomainFlowError("confirmation_required")
         if await self.read(snapshot.zone.name) != snapshot:
             raise DomainFlowError("stale_plan")
-        await call(self.ctx, provider.delete_zone(snapshot.zone))
-        if await self.find(snapshot.zone.name):
+        try:
+            await call(self.ctx, provider.delete_zone(snapshot.zone))
+        except DomainFlowError as error:
+            if (
+                error.outcome == "not_applied"
+                or await _readback(self.find(snapshot.zone.name)) is not None
+            ):
+                raise
+            return
+        if await _readback(self.find(snapshot.zone.name)) is not None:
             raise DomainFlowError("unverified", outcome="unknown")
 
 
@@ -242,8 +270,16 @@ class DelegationService(RegistrationService):
             raise DomainFlowError("confirmation_required")
         if await self.check_dnssec(domain) is not False:
             raise DomainFlowError("dnssec")
-        await call(self.ctx, registrar.set_nameservers(domain, ns))
-        if await self.get_nameservers(domain) != ns:
+        try:
+            await call(self.ctx, registrar.set_nameservers(domain, ns))
+        except DomainFlowError as error:
+            if (
+                error.outcome == "not_applied"
+                or await _readback(self.get_nameservers(domain)) != ns
+            ):
+                raise
+            return
+        if await _readback(self.get_nameservers(domain)) != ns:
             raise DomainFlowError("unverified", outcome="unknown")
 
 
@@ -268,20 +304,29 @@ class VerificationService:
             ),
         )
 
-    def web(self) -> WebChecks:
-        checks = require(self.ctx.checks)
-        if not isinstance(checks, WebChecks):
-            raise DomainFlowError("unsupported")
-        return checks
-
     async def http(self, name: str) -> bool:
-        return await _probe(self.ctx, self.web().http(hostname(name)))
+        checks = require(self.ctx.checks)
+        if not isinstance(checks, HTTPCheck):
+            raise DomainFlowError("unsupported", role="checks", resource=name)
+        return await _probe(self.ctx, checks.http(hostname(name)))
 
     async def https(self, name: str) -> bool:
-        return await _probe(self.ctx, self.web().https(hostname(name)))
+        checks = require(self.ctx.checks)
+        if not isinstance(checks, HTTPSCheck):
+            raise DomainFlowError("unsupported", role="checks", resource=name)
+        return await _probe(self.ctx, checks.https(hostname(name)))
 
     async def certificate(self, name: str) -> bool:
-        return await _probe(self.ctx, self.web().certificate(hostname(name)))
+        checks = require(self.ctx.checks)
+        if not isinstance(checks, CertificateCheck):
+            raise DomainFlowError("unsupported", role="checks", resource=name)
+        return await _probe(self.ctx, checks.certificate(hostname(name)))
+
+    async def custom(self, name: str) -> bool:
+        checks = require(self.ctx.checks)
+        if not isinstance(checks, CustomCheck):
+            raise DomainFlowError("unsupported", role="checks", resource=name)
+        return await _probe(self.ctx, checks.custom(hostname(name)))
 
     async def readiness(
         self,
@@ -291,9 +336,11 @@ class VerificationService:
         *,
         http: bool = False,
         https: bool = False,
+        custom: bool = False,
     ) -> bool:
         return (
             await self.dns(name, expected, nameservers)
             and (not http or await self.http(name))
             and (not https or await self.https(name))
+            and (not custom or await self.custom(name))
         )

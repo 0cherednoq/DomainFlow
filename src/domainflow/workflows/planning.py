@@ -8,6 +8,7 @@ from domainflow.models import (
     Access,
     Change,
     ChangeSet,
+    Delegation,
     DomainFlowError,
     Record,
     Snapshot,
@@ -184,7 +185,21 @@ async def _creation(ctx: Context, p: Plan) -> Plan:
     return p.model_copy(update={"warnings": warnings})
 
 
-async def _prepare(ctx: Context, p: Plan) -> Plan:
+async def _parent(ctx: Context, domain: str) -> Delegation:
+    service = DelegationService(ctx)
+    parent = await service.inspect(domain)
+    if parent.registered is False:
+        raise DomainFlowError("unregistered")
+    if parent.source != "parent":
+        raise DomainFlowError("delegation_unknown")
+    if not parent.nameservers and parent.registered is None:
+        if ctx.registrar is None:
+            raise DomainFlowError("delegation_unknown")
+        await service.get(domain)
+    return parent
+
+
+async def _prepare(ctx: Context, p: Plan, previous: Plan | None) -> Plan:
     dns = require(ctx.dns)
     zones = Zones(ctx, dns)
     req = p.request
@@ -193,16 +208,27 @@ async def _prepare(ctx: Context, p: Plan) -> Plan:
         cleanup = cleanup_diff(old, expand(req.domain, req.hosts))
         return p.model_copy(update={"old": old, "cleanup": cleanup, "zone": old.zone})
     if isinstance(req, Sites):
-        p = await _sites(ctx, p, req)
+        p = (
+            await _sites(ctx, p, req)
+            if previous is None
+            else p.model_copy(
+                update={
+                    "desired": previous.desired,
+                    "old": previous.old,
+                    "cleanup": previous.cleanup,
+                    "cleanup_error": previous.cleanup_error,
+                    "cleanup_not_before": previous.cleanup_not_before,
+                    "warnings": tuple(
+                        w for w in previous.warnings if w.startswith("old_dependency:")
+                    ),
+                }
+            )
+        )
     zone = await zones.covering(p.domain)
     if isinstance(req, MigrateRequest) and zone and zone.name != p.domain:
         raise DomainFlowError("wrong_zone")
     domain = zone.name if zone else p.domain
-    parent = await DelegationService(ctx).inspect(domain)
-    if parent.registered is False:
-        raise DomainFlowError("unregistered")
-    if parent.source != "parent" or (not parent.nameservers and parent.registered is not True):
-        raise DomainFlowError("delegation_unknown")
+    parent = await _parent(ctx, domain)
     p = p.model_copy(update={"domain": domain, "zone": zone, "parent": parent})
     if not zone:
         return await _creation(ctx, p)
@@ -438,7 +464,7 @@ def _review(p: Plan, g: Graph) -> Plan:
     )
 
 
-async def plan(ctx: Context, request: Request) -> Plan:
+async def plan(ctx: Context, request: Request, *, previous: Plan | None = None) -> Plan:
     domain = request.new if isinstance(request, Sites) else request.domain
     dns = ctx.dns
     initial = Plan(
@@ -451,7 +477,7 @@ async def plan(ctx: Context, request: Request) -> Plan:
         capabilities=dns.capabilities if dns else None,
     )
     try:
-        prepared = await _prepare(ctx, initial)
+        prepared = await _prepare(ctx, initial, previous)
     except DomainFlowError as error:
         if error.retryable:
             failure = error.failure("domain.retry:" + domain)

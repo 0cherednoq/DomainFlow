@@ -66,7 +66,7 @@ async def _create(ctx: Context, op: Operation, step: Step) -> Decision:
     await _check_origin(ctx, op)
     zone = await Zones(ctx, dns).find(p.domain)
     if zone:
-        fresh = await plan(ctx, p.request)
+        fresh = await plan(ctx, p.request, previous=p)
         if fresh.inspection_error:
             raise DomainFlowError.from_failure(fresh.inspection_error)
         if fresh.zone is None:
@@ -75,8 +75,6 @@ async def _create(ctx: Context, op: Operation, step: Step) -> Decision:
             step.created_zone and not same_zone(step.created_zone, zone)
         ):
             raise DomainFlowError("stale_plan")
-        if p.old and fresh.old and isinstance(p.request, Sites) and copies_sites(p.request):
-            _same(fresh.old, p.old)
         # Retain the history of the original creation across the new planning boundary.
         inspect = fresh.steps[0]
         refreshed = inspect.model_copy(
@@ -324,6 +322,8 @@ async def check_site(ctx: Context, op: Operation, step: Step, passed: list[str])
         passed.append("http")
     if req.verify_https and "https" not in passed and await checks.https(step.name):
         passed.append("https")
+    if req.verify_custom and "custom" not in passed and await checks.custom(step.name):
+        passed.append("custom")
 
 
 async def _retry_plan(ctx: Context, op: Operation, step: Step) -> Decision:

@@ -237,6 +237,7 @@ class Operation(Value):
                 ("dns", req.verify_dns),
                 ("http", req.verify_http),
                 ("https", req.verify_https),
+                ("custom", req.verify_custom),
             )
             if enabled
         }

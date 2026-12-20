@@ -135,6 +135,8 @@ def _error(ctx: Context, op: Operation, step: Step, error: DomainFlowError) -> O
     if isinstance(error, DriftError):
         op = op.model_copy(update={"observed": error.observed})
     failure = error.failure(step.id)
+    if op.intent == step.id:
+        failure = failure.model_copy(update={"outcome": op.outcome or "unknown"})
     step = step.model_copy(update={"error": failure})
     if error.retryable:
         return _wait(ctx, op, step, error.code)
@@ -202,7 +204,7 @@ async def _sites(ctx: Context, op: Operation) -> Operation:
     req = op.plan.request
     if not isinstance(req, Sites):
         raise DomainFlowError("invalid_request")
-    count = sum((req.verify_dns, req.verify_http, req.verify_https))
+    count = sum((req.verify_dns, req.verify_http, req.verify_https, req.verify_custom))
     limit = asyncio.Semaphore(ctx.concurrency)
 
     async def verify(step: Step) -> Step:
@@ -318,6 +320,18 @@ def resume(ctx: Context, op: Operation) -> Operation:
     )
 
 
+def _budget(ctx: Context, op: Operation, step: Step, authorized: bool) -> Operation:
+    now = ctx.clock.now()
+    if authorized:
+        # This generator knows the provider call has not started. A restored
+        # intent does not give the same guarantee and must stay unresolved.
+        step = step.model_copy(update={"status": "waiting", "next_run_at": now, "reason": "budget"})
+        return _update(
+            ctx, op, step, status="waiting", next_run_at=now, reason="budget", intent=None
+        )
+    return _update(ctx, op, status="waiting", next_run_at=now, reason="budget")
+
+
 async def execute(ctx: Context, op: Operation, *, force: bool = False) -> AsyncGenerator[Operation]:
     if op.version != 1:
         raise DomainFlowError("unsupported_version")
@@ -332,8 +346,8 @@ async def execute(ctx: Context, op: Operation, *, force: bool = False) -> AsyncG
         if _expired(op, step, now):
             yield _stop(ctx, op, step, "timeout")
             return
-        if ctx.clock.monotonic() - began >= op.timing.budget and not authorized:
-            yield _update(ctx, op, status="waiting", next_run_at=now, reason="budget")
+        if ctx.clock.monotonic() - began >= op.timing.budget:
+            yield _budget(ctx, op, step, authorized)
             return
         if step.group == "site.verify":
             op = await _sites(ctx, op)

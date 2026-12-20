@@ -66,17 +66,22 @@ class Probe:
             record.name == name for record in expected
         )
 
+    async def custom(self, name):
+        return name == "new.test"
+
 
 async def main():
     dns = MemoryDNS()
     flow = DomainFlow(dns=dns, checks=Probe())
-    plan = await flow.plan(domainflow.ConnectRequest(new="new.test", target="203.0.113.10"))
+    request = domainflow.ConnectRequest(new="new.test", target="203.0.113.10", verify_custom=True)
+    plan = await flow.plan(request)
     assert not plan.blockers and not dns.snapshot.records
     original = await flow.start(plan)
     restored = Operation.model_validate_json(original.model_dump_json())
     assert restored == original
     result = await flow.run(restored)
     assert result.status == "succeeded" and result.sites[0].ready
+    assert result.sites[0].passed == ("dns", "custom")
     assert dns.snapshot.records[0].content == "203.0.113.10"
 
 

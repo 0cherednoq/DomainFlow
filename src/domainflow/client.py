@@ -32,6 +32,7 @@ class SiteOptions(TypedDict, total=False):
     verify_dns: bool
     verify_http: bool
     verify_https: bool
+    verify_custom: bool
     create_records_before_ns: bool
     hosts: tuple[str, ...]
     target: Destination
@@ -114,6 +115,7 @@ class DomainFlow:
             "http": self.verification.http,
             "https": self.verification.https,
             "certificate": self.verification.certificate,
+            "custom": self.verification.custom,
         }
         observations = []
         for key in checks:
