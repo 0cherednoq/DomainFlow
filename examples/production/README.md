@@ -2,6 +2,20 @@
 
 This example uses Cloudflare for the destination zone. You can add Namecheap as the registrar and, independently, select it as the existing DNS provider for the destination domain. Pass the old domain, new domain and server IP directly to each call. Keep the Cloudflare API token and Namecheap API key in your secret manager.
 
+## Run a direct replacement
+
+[`replace.py`](replace.py) **can write DNS records**. To see the proposed changes first, use the [read-only preview](#preview-a-replacement).
+
+1. [Configure your providers](#configure-the-deployment) in `.env` at the repository root.
+2. In [`replace.py`](replace.py), replace `old.test`, `new.test` and `203.0.113.10` with your old domain, new domain and server IP.
+3. Run the module from the repository root.
+
+```bash
+uv run --locked --env-file .env python -m examples.production.replace
+```
+
+The example selects only the root domain and keeps the old records. It prints the operation status and exits with code 0 only for `succeeded`.
+
 ## Verify the integration offline
 
 From the repository root with Python 3.12+ and uv, run the following commands.
@@ -40,15 +54,16 @@ For local use, copy [`.env.example`](.env.example) to `.env` at the repository r
 
 ## Preview a replacement
 
-Replace `old.test`, `new.test` and `203.0.113.10` with your own values. This command makes **read-only network requests** for the root domain and `www`.
+Use the same domains and IP as in [`replace.py`](replace.py). This command makes **read-only network requests** for the root domain.
 
 ```bash
 uv run --locked --env-file .env python -m examples.production \
-  --old old.test --new new.test --target 203.0.113.10 \
-  --host @ --host www
+  --old old.test --new new.test --target 203.0.113.10
 ```
 
-Omit `--target` to copy the selected old routes. Omit `--host` to select only the specified name. The output is a JSON summary with site, record change, step, warning, approval and blocker counts. If `zone_creation` is true, record changes are recalculated after creation. Exit code 0 means the preview has no blockers. Code 1 means a blocked or unavailable preview. Code 2 means invalid arguments or configuration. A successful preview grants no approval.
+To include `www`, add `--host @ --host www` to the preview and `hosts=("@", "www")` to `flow.replace()`. Omit `--target` to copy the selected old routes.
+
+The output is a JSON summary with site, record change, step, warning, approval and blocker counts. If `zone_creation` is true, record changes are recalculated after creation. Exit code 0 means the preview has no blockers. Code 1 means a blocked or unavailable preview. Code 2 means invalid arguments or configuration. A successful preview grants no approval.
 
 ## Preview in Python
 
@@ -68,7 +83,6 @@ async def main() -> None:
             old="old.test",
             new="new.test",
             target="203.0.113.10",
-            hosts=("@", "www"),
         )
         plan = await flow.plan(request)
         print(f"Steps: {len(plan.steps)}, blockers: {len(plan.blockers)}")

@@ -1,20 +1,22 @@
 """Offline checks for an application's settings and dependency injection."""
 
 import os
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import DEFAULT, patch
 from urllib.parse import parse_qs
 
 import httpx
 import pytest
+from examples.production import replace
 from examples.production.bootstrap import open_flow
 from examples.production.settings import ConfigurationError, Settings, load_settings
 from pydantic import ValidationError
 
-from domainflow import Delegation, DomainFlowError, MigrateRequest
+from domainflow import Delegation, DomainFlow, DomainFlowError, MigrateRequest, Record
 from tests.test_adapters import NAME, NS, ZONE, hosts, nameservers, page, xml
 from tests.test_flow import NS as TARGET_NS
-from tests.test_flow import Probe
+from tests.test_flow import Memory, Probe, Time
 
 CF_VALUE = "offline-cloudflare-token"
 NC_VALUE = "offline-namecheap-key"
@@ -272,3 +274,31 @@ def test_invalid_nested_json_is_not_exposed(clean_env: pytest.MonkeyPatch) -> No
         load_settings()
     assert captured.value.__context__ is captured.value.__cause__ is None
     assert CF_VALUE not in repr(captured.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("cloudflare_env")
+async def test_replace_example_publishes_once(capsys: pytest.CaptureFixture[str]) -> None:
+    dns = Memory()
+    flow = DomainFlow(dns=dns, checks=Probe(), clock=Time())
+    with patch.object(replace, "open_flow", return_value=nullcontext(flow)) as opened:
+        assert await replace.main() == 0
+        opened.assert_called_once_with(load_settings())
+        assert await replace.main() == 0
+    assert capsys.readouterr().out == "succeeded\nsucceeded\n"
+    assert dns.log == ["write"]
+    (record,) = dns.snapshot.records
+    assert (record.name, record.type, record.content) == ("new.test", "A", "203.0.113.10")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("cloudflare_env")
+async def test_replace_example_leaves_conflict_for_review(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    dns = Memory(NAME, Record(name=NAME, type="A", content="192.0.2.1"))
+    flow = DomainFlow(dns=dns, checks=Probe(), clock=Time())
+    with patch.object(replace, "open_flow", return_value=nullcontext(flow)):
+        assert await replace.main() == 1
+    assert capsys.readouterr().out == "action_required\n"
+    assert not dns.log

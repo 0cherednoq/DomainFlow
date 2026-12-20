@@ -2,6 +2,8 @@
 
 DomainFlow is an async Python 3.12+ library for managing DNS. In this example, **Namecheap** is the registrar and **Cloudflare** hosts DNS.
 
+See [`replace.py`](https://github.com/0cherednoq/DomainFlow/blob/main/examples/production/replace.py) for a runnable example that applies DNS changes.
+
 ## Replace a domain
 
 You're moving a site from `old.test` to `new.test`. The server IP is `203.0.113.10`. With [configured clients](#configure-the-clients), pass all three values directly to `replace()`.
